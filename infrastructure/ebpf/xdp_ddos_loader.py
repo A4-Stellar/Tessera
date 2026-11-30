@@ -35,6 +35,13 @@ try:
 except ImportError:
     HAS_PROMETHEUS = False
 
+try:
+    import grpc
+    from concurrent import futures as grpc_futures
+    HAS_GRPC = True
+except ImportError:
+    HAS_GRPC = False
+
 # Default Embargoed Country ISO-3166 Codes
 DEFAULT_EMBARGOED_COUNTRIES = {"CU", "IR", "KP", "SY", "RU"}
 
@@ -335,6 +342,131 @@ class HttpControlPlaneHandler(BaseHTTPRequestHandler):
         return
 
 
+class GrpcDdosControlServicer:
+    """gRPC implementation of the DdosControlService defined in ddos_control.proto.
+
+    Uses the same ControlPlaneManager as the HTTP fallback so both interfaces
+    share identical runtime state.  The generated stubs are imported lazily
+    because ``grpc_tools.protoc`` may not have been run yet on every machine.
+    """
+
+    def __init__(self, manager: ControlPlaneManager):
+        self.manager = manager
+
+    def BlockIp(self, request, context):
+        ok, msg = self.manager.block_ip(
+            request.ip_or_cidr,
+            reason=request.reason or "grpc_api",
+            ttl_sec=request.ttl_seconds,
+        )
+        return _grpc_block_response(ok, msg, len(self.manager.list_blocked()))
+
+    def UnblockIp(self, request, context):
+        ok, msg = self.manager.unblock_ip(request.ip_or_cidr)
+        return _grpc_unblock_response(ok, msg, len(self.manager.list_blocked()))
+
+    def ListBlocked(self, request, context):
+        entries = self.manager.list_blocked()
+        limit = request.limit or len(entries)
+        offset = request.offset or 0
+        page = entries[offset : offset + limit]
+        return _grpc_list_response(page, len(entries))
+
+    def GetStats(self, request, context):
+        m = self.manager.metrics
+        return _grpc_stats_response(m)
+
+
+def _try_import_pb2(name):
+    try:
+        import ddos_control_pb2  # type: ignore[import-not-found]
+        return getattr(ddos_control_pb2, name)
+    except (ImportError, AttributeError):
+        return None
+
+
+class _SimpleResponse:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+def _grpc_block_response(ok, msg, total):
+    """Build a BlockIpResponse using generated stubs or a plain fallback."""
+    cls = _try_import_pb2("BlockIpResponse")
+    if cls:
+        return cls(success=ok, message=msg, total_blocked=total)
+    return _SimpleResponse(success=ok, message=msg, total_blocked=total)
+
+
+def _grpc_unblock_response(ok, msg, total):
+    cls = _try_import_pb2("UnblockIpResponse")
+    if cls:
+        return cls(success=ok, message=msg, total_blocked=total)
+    return _SimpleResponse(success=ok, message=msg, total_blocked=total)
+
+
+def _grpc_list_response(entries, total):
+    cls_entry = _try_import_pb2("BlockedEntry")
+    cls_resp = _try_import_pb2("ListBlockedResponse")
+    items = []
+    for e in entries:
+        kw = dict(
+            ip_or_cidr=e.get("ip_or_cidr", ""),
+            reason=e.get("reason", ""),
+            blocked_at_ns=int(e.get("blocked_at", 0) * 1e9),
+            expires_at_ns=int(e.get("expires_at", 0) * 1e9),
+        )
+        items.append(cls_entry(**kw) if cls_entry else _SimpleResponse(**kw))
+    if cls_resp:
+        return cls_resp(entries=items, total_count=total)
+    return _SimpleResponse(entries=items, total_count=total)
+
+
+def _grpc_stats_response(m):
+    cls = _try_import_pb2("GetStatsResponse")
+    kw = dict(
+        total_packets=0,
+        syn_passed=m.passes_by_protocol.get("tcp_syn", 0),
+        syn_dropped=m.drops_by_reason.get("syn_flood", 0),
+        geoip_dropped=m.drops_by_reason.get("geoip_embargo", 0),
+        dynamic_dropped=m.drops_by_reason.get("dynamic_block", 0),
+        other_passed=m.passes_by_protocol.get("other", 0),
+        active_rate_limit_entries=m.active_rate_limit_entries,
+    )
+    if cls:
+        return cls(**kw)
+    return _SimpleResponse(**kw)
+
+
+def start_grpc_control_plane(manager: ControlPlaneManager, host: str = "0.0.0.0", port: int = 50052) -> Optional[Any]:
+    """Start the gRPC control plane server in a background thread.
+
+    Returns the grpc.Server instance, or None if grpc is unavailable.
+    """
+    if not HAS_GRPC:
+        logging.warning("grpcio not installed; gRPC control plane disabled.")
+        return None
+
+    try:
+        import ddos_control_pb2_grpc  # type: ignore[import-not-found]
+    except ImportError:
+        logging.warning(
+            "Generated gRPC stubs not found (run: python -m grpc_tools.protoc "
+            "-I. --python_out=. --grpc_python_out=. ddos_control.proto). "
+            "gRPC control plane disabled."
+        )
+        return None
+
+    server = grpc.server(grpc_futures.ThreadPoolExecutor(max_workers=4))
+    servicer = GrpcDdosControlServicer(manager)
+    ddos_control_pb2_grpc.add_DdosControlServiceServicer_to_server(servicer, server)
+    bind_addr = f"{host}:{port}"
+    server.add_insecure_port(bind_addr)
+    server.start()
+    logging.info("gRPC control plane listening on %s", bind_addr)
+    return server
+
+
 def start_control_plane_server(manager: ControlPlaneManager, host: str = "0.0.0.0", port: int = 50051) -> HTTPServer:
     """Spawns background control plane server thread."""
     handler = type("ConfiguredHandler", (HttpControlPlaneHandler,), {"manager": manager})
@@ -350,7 +482,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interface", "-i", default="eth0", help="Network interface to attach XDP (e.g. eth0, ens3)")
     parser.add_argument("--mode", default="drv", choices=["drv", "skb", "hw"], help="XDP attach mode (default: drv)")
     parser.add_argument("--geoip-file", default="", help="Path to MaxMind GeoIP CIDR CSV file")
-    parser.add_argument("--control-port", type=int, default=50051, help="Control plane port")
+    parser.add_argument("--control-port", type=int, default=50051, help="HTTP control plane port")
+    parser.add_argument("--grpc-port", type=int, default=50052, help="gRPC control plane port")
     parser.add_argument("--metrics-port", type=int, default=9104, help="Prometheus exporter port")
     parser.add_argument("--syn-rate", type=int, default=100, help="SYN token bucket refill rate/sec per IP")
     parser.add_argument("--bucket-capacity", type=int, default=200, help="SYN token bucket max burst capacity")
@@ -402,9 +535,10 @@ def main():
     except Exception as e:
         logging.error("Failed to compile/attach XDP program: %s. Continuing in simulation mode.", e)
 
-    # Start Control Plane Server
+    # Start Control Plane Servers (HTTP + gRPC)
     control_mgr = ControlPlaneManager(bpf_instance=bpf, metrics=metrics)
     server = start_control_plane_server(control_mgr, port=args.control_port)
+    grpc_server = start_grpc_control_plane(control_mgr, port=args.grpc_port)
 
     # Graceful shutdown handler
     running = True
@@ -420,6 +554,8 @@ def main():
             except Exception:
                 pass
         server.shutdown()
+        if grpc_server is not None:
+            grpc_server.stop(grace=2)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, sig_handler)
