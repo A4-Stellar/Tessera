@@ -122,6 +122,63 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(len(manager.list_blocked()), 0)
 
 
+class GrpcControlPlaneTests(unittest.TestCase):
+    """Tests for the gRPC servicer logic (without a live gRPC server)."""
+
+    def test_grpc_servicer_block_and_list(self):
+        metrics = DdosMetricsCollector()
+        manager = ControlPlaneManager(metrics=metrics)
+
+        from xdp_ddos_loader import GrpcDdosControlServicer
+        servicer = GrpcDdosControlServicer(manager)
+
+        # Build a mock request object for BlockIp
+        class MockBlockReq:
+            ip_or_cidr = "198.51.100.0/24"
+            reason = "grpc_test"
+            ttl_seconds = 0
+
+        class MockListReq:
+            limit = 0
+            offset = 0
+
+        class MockStatsReq:
+            pass
+
+        # Block via servicer
+        resp = servicer.BlockIp(MockBlockReq(), None)
+        self.assertTrue(manager.is_blocked("198.51.100.1"))
+        self.assertEqual(len(manager.list_blocked()), 1)
+
+        # List via servicer
+        list_resp = servicer.ListBlocked(MockListReq(), None)
+        self.assertGreaterEqual(len(manager.list_blocked()), 1)
+
+        # Stats via servicer
+        stats_resp = servicer.GetStats(MockStatsReq(), None)
+
+    def test_grpc_servicer_unblock(self):
+        metrics = DdosMetricsCollector()
+        manager = ControlPlaneManager(metrics=metrics)
+
+        from xdp_ddos_loader import GrpcDdosControlServicer
+        servicer = GrpcDdosControlServicer(manager)
+
+        class MockBlockReq:
+            ip_or_cidr = "10.0.0.1"
+            reason = "test"
+            ttl_seconds = 0
+
+        class MockUnblockReq:
+            ip_or_cidr = "10.0.0.1"
+
+        servicer.BlockIp(MockBlockReq(), None)
+        self.assertTrue(manager.is_blocked("10.0.0.1"))
+
+        servicer.UnblockIp(MockUnblockReq(), None)
+        self.assertFalse(manager.is_blocked("10.0.0.1"))
+
+
 class SynFloodLoadTestVerification(unittest.TestCase):
     def test_10gbps_syn_flood_sla(self):
         res = run_load_test(
