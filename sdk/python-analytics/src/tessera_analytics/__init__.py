@@ -5,6 +5,17 @@ from .analytics import (
     monte_carlo_var,
     stress_test_portfolio,
 )
+from .deprecation import (
+    parse_successor,
+    request_with_deprecation_warning,
+    warn_if_deprecated,
+)
+from .kafka_events import (
+    AvroBinaryDecoder,
+    CachedSchemaRegistryClient,
+    KafkaEventSource,
+    SchemaRegistryClient,
+)
 from .export import (
     export_to_notebook,
     from_arrow_stream,
@@ -39,5 +50,12 @@ __all__ = [
     "DripYieldForecast",
     "HolderMetrics",
     "RetentionMetrics",
+    "parse_successor",
+    "warn_if_deprecated",
+    "request_with_deprecation_warning",
+    "SchemaRegistryClient",
+    "CachedSchemaRegistryClient",
+    "AvroBinaryDecoder",
+    "KafkaEventSource",
     "__version__",
 ]

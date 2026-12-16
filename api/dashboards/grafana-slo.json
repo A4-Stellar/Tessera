@@ -1,0 +1,462 @@
+{
+  "title": "Tessera API — SLO Error Budget",
+  "uid": "tessera-api-slo",
+  "description": "Multi-window burn rate SLO dashboard with error budget burn-down (Issue #471).",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "utc",
+  "time": { "from": "now-30d", "to": "now" },
+  "refresh": "1m",
+  "tags": ["tessera", "slo", "error-budget"],
+  "annotations": {
+    "list": [
+      {
+        "name": "Deploys",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "enable": true,
+        "expr": "changes(process_start_time_seconds[1m]) > 0",
+        "tagKeys": "deploy",
+        "titleFormat": "API restart / deploy"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Availability — Error Budget Remaining",
+      "description": "Fraction of the 30-day availability error budget still unspent. 1 = untouched, 0 = exhausted, negative = SLO breached.",
+      "type": "gauge",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": -0.5,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0 },
+              { "color": "yellow", "value": 0.25 },
+              { "color": "green", "value": 0.5 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "tessera:error_budget:remaining_ratio{slo=\"availability\"}",
+          "legendFormat": "Availability"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Latency — Error Budget Remaining",
+      "description": "Fraction of the 30-day latency error budget still unspent.",
+      "type": "gauge",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": -0.5,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0 },
+              { "color": "yellow", "value": 0.25 },
+              { "color": "green", "value": 0.5 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "tessera:error_budget:remaining_ratio{slo=\"latency\"}",
+          "legendFormat": "Latency"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Availability SLO Target",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 3, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" } },
+      "targets": [
+        { "expr": "tessera:slo_objective:ratio{slo=\"availability\"}", "legendFormat": "Target" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Latency SLO Target",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 3, "x": 15, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" } },
+      "targets": [
+        { "expr": "tessera:slo_objective:ratio{slo=\"latency\"}", "legendFormat": "Target" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Current Error Rate (5m)",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 3, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.001 },
+              { "color": "red", "value": 0.01 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "tessera:api_availability:error_ratio_rate5m", "legendFormat": "5m error rate" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Current p99 Latency (5m)",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 3, "x": 21, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.08 },
+              { "color": "red", "value": 0.1 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "tessera:api_latency:p99_seconds_rate5m", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Request Rate (5m)",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 3 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "tessera:api_requests:rate5m", "legendFormat": "req/s" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Slow Request Ratio (5m, > 100ms)",
+      "type": "stat",
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 3 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.005 },
+              { "color": "red", "value": 0.01 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "tessera:api_latency:slow_ratio_rate5m", "legendFormat": "slow %" }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Error Budget Burn-Down",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 }
+    },
+    {
+      "id": 9,
+      "title": "Availability — Error Budget Burn-Down (30d)",
+      "description": "Shows the remaining availability error budget over the 30-day window. When it hits 0 the SLO is breached.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": -0.1,
+          "max": 1.1,
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0 },
+              { "color": "yellow", "value": 0.25 },
+              { "color": "green", "value": 0.5 }
+            ]
+          },
+          "color": { "mode": "continuous-GrYlRd" }
+        }
+      },
+      "targets": [
+        {
+          "expr": "tessera:error_budget:remaining_ratio{slo=\"availability\"}",
+          "legendFormat": "Budget remaining"
+        }
+      ],
+      "options": {
+        "tooltip": { "mode": "multi" }
+      }
+    },
+    {
+      "id": 10,
+      "title": "Latency — Error Budget Burn-Down (30d)",
+      "description": "Shows the remaining latency error budget over the 30-day window.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": -0.1,
+          "max": 1.1,
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0 },
+              { "color": "yellow", "value": 0.25 },
+              { "color": "green", "value": 0.5 }
+            ]
+          },
+          "color": { "mode": "continuous-GrYlRd" }
+        }
+      },
+      "targets": [
+        {
+          "expr": "tessera:error_budget:remaining_ratio{slo=\"latency\"}",
+          "legendFormat": "Budget remaining"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "Multi-Window Burn Rates",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }
+    },
+    {
+      "id": 11,
+      "title": "Availability — Burn Rate (all windows)",
+      "description": "Burn rate multiplier per window. Sustainable = 1x. Fast burn fires at 14.4x, slow burn at 6x.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "lineWidth": 2, "fillOpacity": 5 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "14.4x threshold" },
+            "properties": [
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 5] } },
+              { "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "6x threshold" },
+            "properties": [
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 5] } },
+              { "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        { "expr": "tessera:error_budget:burn_rate5m{slo=\"availability\"}", "legendFormat": "5m" },
+        { "expr": "tessera:error_budget:burn_rate30m{slo=\"availability\"}", "legendFormat": "30m" },
+        { "expr": "tessera:error_budget:burn_rate1h{slo=\"availability\"}", "legendFormat": "1h" },
+        { "expr": "tessera:error_budget:burn_rate6h{slo=\"availability\"}", "legendFormat": "6h" },
+        { "expr": "tessera:error_budget:burn_rate1d{slo=\"availability\"}", "legendFormat": "1d" },
+        { "expr": "tessera:error_budget:burn_rate3d{slo=\"availability\"}", "legendFormat": "3d" },
+        { "expr": "vector(14.4)", "legendFormat": "14.4x threshold" },
+        { "expr": "vector(6)", "legendFormat": "6x threshold" }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Latency — Burn Rate (all windows)",
+      "description": "Burn rate multiplier per window for the latency SLO.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "lineWidth": 2, "fillOpacity": 5 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "14.4x threshold" },
+            "properties": [
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 5] } },
+              { "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "6x threshold" },
+            "properties": [
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 5] } },
+              { "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        { "expr": "tessera:error_budget:burn_rate5m{slo=\"latency\"}", "legendFormat": "5m" },
+        { "expr": "tessera:error_budget:burn_rate30m{slo=\"latency\"}", "legendFormat": "30m" },
+        { "expr": "tessera:error_budget:burn_rate1h{slo=\"latency\"}", "legendFormat": "1h" },
+        { "expr": "tessera:error_budget:burn_rate6h{slo=\"latency\"}", "legendFormat": "6h" },
+        { "expr": "tessera:error_budget:burn_rate1d{slo=\"latency\"}", "legendFormat": "1d" },
+        { "expr": "tessera:error_budget:burn_rate3d{slo=\"latency\"}", "legendFormat": "3d" },
+        { "expr": "vector(14.4)", "legendFormat": "14.4x threshold" },
+        { "expr": "vector(6)", "legendFormat": "6x threshold" }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "SLI Detail",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }
+    },
+    {
+      "id": 13,
+      "title": "Availability — Error Ratio Over Time",
+      "description": "5xx error ratio at multiple windows (5m, 1h, 6h, 1d). Objective = 0.1% (0.001).",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "custom": { "lineWidth": 2 } }
+      },
+      "targets": [
+        { "expr": "tessera:api_availability:error_ratio_rate5m", "legendFormat": "5m" },
+        { "expr": "tessera:api_availability:error_ratio_rate1h", "legendFormat": "1h" },
+        { "expr": "tessera:api_availability:error_ratio_rate6h", "legendFormat": "6h" },
+        { "expr": "tessera:api_availability:error_ratio_rate1d", "legendFormat": "1d" },
+        { "expr": "vector(0.001)", "legendFormat": "budget (0.1%)" }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Latency — Slow Ratio Over Time",
+      "description": "Fraction of requests exceeding 100ms at multiple windows. Objective = 1% (0.01).",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "custom": { "lineWidth": 2 } }
+      },
+      "targets": [
+        { "expr": "tessera:api_latency:slow_ratio_rate5m", "legendFormat": "5m" },
+        { "expr": "tessera:api_latency:slow_ratio_rate1h", "legendFormat": "1h" },
+        { "expr": "tessera:api_latency:slow_ratio_rate6h", "legendFormat": "6h" },
+        { "expr": "tessera:api_latency:slow_ratio_rate1d", "legendFormat": "1d" },
+        { "expr": "vector(0.01)", "legendFormat": "budget (1%)" }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "p99 Latency Over Time",
+      "description": "API p99 response time. SLO threshold = 100ms.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.1 }
+            ]
+          },
+          "color": { "mode": "continuous-GrYlRd" }
+        }
+      },
+      "targets": [
+        { "expr": "tessera:api_latency:p99_seconds_rate5m", "legendFormat": "p99 (5m)" }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Request Volume by Status Class",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "custom": { "lineWidth": 2, "fillOpacity": 20, "stacking": { "mode": "normal" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "5xx" }, "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "4xx" }, "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "2xx" }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] }
+        ]
+      },
+      "targets": [
+        { "expr": "sum(rate(rwa_http_requests_total{route!~\"/health|/metrics\",status=~\"2..\"}[5m]))", "legendFormat": "2xx" },
+        { "expr": "sum(rate(rwa_http_requests_total{route!~\"/health|/metrics\",status=~\"4..\"}[5m]))", "legendFormat": "4xx" },
+        { "expr": "sum(rate(rwa_http_requests_total{route!~\"/health|/metrics\",status=~\"5..\"}[5m]))", "legendFormat": "5xx" }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "API Error Budget Runbook",
+      "url": "https://github.com/A4-Stellar/Tessera/blob/main/docs/runbooks/api-error-budget.md",
+      "icon": "doc",
+      "type": "link",
+      "tooltip": "Runbook for all SLO burn rate alerts"
+    },
+    {
+      "title": "Tessera API Dashboard",
+      "url": "/d/tessera-api",
+      "type": "link",
+      "tooltip": "Main API operational dashboard"
+    }
+  ]
+}
