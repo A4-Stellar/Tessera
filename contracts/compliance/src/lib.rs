@@ -15,6 +15,7 @@ use soroban_sdk::{
 mod attestation;
 pub mod concentration;
 pub mod multisig_transfer;
+pub mod offering;
 mod oracle_verifier;
 pub mod velocity;
 pub mod wash_trade;
@@ -25,6 +26,7 @@ mod zk_aggregator_test;
 pub use attestation::{IdentityAttestation, RevocationProof};
 pub use concentration::{ConcentrationLimit, ExposureSnapshot};
 pub use multisig_transfer::{MultiSigTransferPolicy, PendingTransfer};
+pub use offering::{OfferingRule, OfferingRuleType};
 pub use oracle_verifier::{
     OracleAttestation, OracleConfig, OracleSignature, PriceData, Sep40Asset,
 };
@@ -125,6 +127,8 @@ pub enum Error {
     InvalidIdentityCredential = 40,
     /// Issue #537 (wash-trade and circular self-transfer detection), appended after 40.
     WashTradeConfigInvalid = 41,
+    /// Issue #538 (Reg S / Reg D offering rules & US-person geofencing), appended after 41.
+    OfferingRuleInvalid = 42,
 }
 
 #[derive(Clone)]
@@ -952,6 +956,78 @@ impl ComplianceContract {
         wash_trade::get_ring_entries(&env, &account)
     }
 
+
+    // ---- issue #538: Reg S / Reg D lockup & dynamic US-person geofencing ----
+
+    /// Configure or replace the offering rule for a token tranche. Admin-authenticated.
+    pub fn set_offering_rule(
+        env: Env,
+        admin: Address,
+        tranche_id: BytesN<32>,
+        rule: OfferingRule,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_rule(&env, &tranche_id, rule);
+    }
+
+    /// Remove a tranche offering rule. Admin-authenticated.
+    pub fn remove_offering_rule(env: Env, admin: Address, tranche_id: BytesN<32>) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::remove_rule(&env, &tranche_id);
+    }
+
+    pub fn get_offering_rule(env: Env, tranche_id: BytesN<32>) -> Option<OfferingRule> {
+        offering::get_rule(&env, &tranche_id)
+    }
+
+    /// Assign a custom ISO jurisdiction code to a bit position (`0..64`) for
+    /// `OfferingRule` allow/block bitmaps. Admin-authenticated.
+    pub fn set_jurisdiction_bit(env: Env, admin: Address, jurisdiction: String, bit: u32) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_jurisdiction_bit(&env, jurisdiction, bit);
+    }
+
+    /// Configure the external `ZkAccreditationContract` (`zk_accreditation.rs`)
+    /// used to verify privacy-preserving accreditation commitments.
+    pub fn set_zk_accreditation_contract(env: Env, admin: Address, verifier: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_zk_accreditation_contract(&env, verifier);
+    }
+
+    /// Bind an investor address to their privacy-preserving ZK accreditation
+    /// identity commitment (no raw net-worth metadata stored on-chain).
+    pub fn bind_accreditation_commitment(
+        env: Env,
+        admin: Address,
+        investor: Address,
+        identity_commitment: Bytes,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::bind_accreditation_commitment(&env, &investor, identity_commitment);
+    }
+
+    /// Returns `true` if `investor` holds a valid accreditation attestation via
+    /// either `zk_aggregator` or `zk_accreditation`.
+    pub fn is_investor_accredited(env: Env, investor: Address) -> bool {
+        offering::is_accredited(&env, &investor)
+    }
+
+    /// Enforce per-tranche Reg S / Reg D lockup, jurisdiction bitmap, US-person
+    /// geofencing, and bilateral accreditation rules for `from -> to`.
+    pub fn check_offering_transfer(
+        env: Env,
+        tranche_id: BytesN<32>,
+        from: Address,
+        to: Address,
+    ) -> bool {
+        offering::check_transfer(&env, &tranche_id, &from, &to)
+    }
+
     pub fn version(_env: Env) -> u64 {
         1
     }
@@ -1091,6 +1167,8 @@ pub mod zk_verifier;
 mod concentration_test;
 #[cfg(test)]
 mod multisig_transfer_test;
+#[cfg(test)]
+mod offering_test;
 #[cfg(test)]
 mod wash_trade_test;
 #[cfg(test)]
