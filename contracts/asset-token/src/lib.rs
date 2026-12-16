@@ -21,8 +21,11 @@ pub mod stock_split;
 mod tests;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
-    BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+};
+use tessera_common::post_quantum::{
+    self, HybridPqProof, MlDsaError, SecurityLevel, SplitSignatureMeta, VerificationMode,
 };
 
 #[contracttype]
@@ -81,6 +84,11 @@ pub enum Error {
     /// threshold; request it with `request_transfer` on the compliance
     /// contract instead.
     BoardApprovalRequired = 53,
+    /// Issue #540: Hybrid post-quantum authentication failed.
+    PqAuthFailed = 54,
+    PqAttestationExpired = 55,
+    PqReplayDetected = 56,
+    PqNativeVerifyUnavailable = 57,
 }
 
 #[contracttype]
@@ -294,6 +302,97 @@ impl AssetTokenContract {
         stock_split::set_balance(&env, &to.clone(), new_balance);
 
         env.events().publish((symbol_short!("mint"), to), amount);
+    }
+
+    // ---- Hybrid Post-Quantum Mint Auth (Issue #540) ----
+
+    pub fn configure_pq_oracle(
+        env: Env,
+        admin: Address,
+        oracle_threshold_pk: BytesN<32>,
+        mode: VerificationMode,
+    ) {
+        Self::require_admin(&env, &admin);
+        post_quantum::configure_oracle(&env, oracle_threshold_pk, mode);
+    }
+
+    pub fn set_pq_verification_mode(env: Env, admin: Address, mode: VerificationMode) {
+        Self::require_admin(&env, &admin);
+        post_quantum::set_verification_mode(&env, mode)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e));
+    }
+
+    pub fn register_pq_key(
+        env: Env,
+        admin: Address,
+        ed25519_pk: BytesN<32>,
+        ml_dsa_pk: Bytes,
+        level: SecurityLevel,
+    ) -> BytesN<32> {
+        Self::require_admin(&env, &admin);
+        post_quantum::register_pq_key(&env, &ed25519_pk, &ml_dsa_pk, level)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_pq_signature_chunk(
+        env: Env,
+        admin: Address,
+        tx_hash: BytesN<32>,
+        key_hash: BytesN<32>,
+        level: SecurityLevel,
+        chunk_index: u32,
+        total_chunks: u32,
+        chunk: Bytes,
+    ) -> SplitSignatureMeta {
+        Self::require_admin(&env, &admin);
+        post_quantum::store_signature_chunk(
+            &env,
+            &tx_hash,
+            &key_hash,
+            level,
+            chunk_index,
+            total_chunks,
+            &chunk,
+        )
+        .unwrap_or_else(|e| Self::panic_pq_error(&env, e))
+    }
+
+    /// Canonical transaction hash bound into hybrid PQ mint proofs.
+    pub fn pq_mint_tx_hash(env: Env, to: Address, amount: i128) -> BytesN<32> {
+        let payload = (
+            symbol_short!("pq_mint"),
+            env.current_contract_address(),
+            to,
+            amount,
+        )
+            .to_xdr(&env);
+        env.crypto().sha256(&payload).into()
+    }
+
+    /// High-value mint gated by hybrid Ed25519 + off-chain ML-DSA oracle attestation.
+    pub fn mint_with_pq_auth(
+        env: Env,
+        admin: Address,
+        to: Address,
+        amount: i128,
+        pq_proof: HybridPqProof,
+    ) {
+        let tx_hash = Self::pq_mint_tx_hash(env.clone(), to.clone(), amount);
+        post_quantum::verify_hybrid_pq_auth(&env, &tx_hash, &pq_proof)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e));
+        Self::mint(env, admin, to, amount);
+    }
+
+    fn panic_pq_error(env: &Env, err: MlDsaError) -> ! {
+        match err {
+            MlDsaError::AttestationExpired => panic_with_error!(env, Error::PqAttestationExpired),
+            MlDsaError::NonceAlreadyUsed => panic_with_error!(env, Error::PqReplayDetected),
+            MlDsaError::NativeHostVerifyUnavailable => {
+                panic_with_error!(env, Error::PqNativeVerifyUnavailable)
+            }
+            _ => panic_with_error!(env, Error::PqAuthFailed),
+        }
     }
 
     pub fn burn(env: Env, from: Address, amount: i128) {

@@ -483,3 +483,88 @@ fn transfer_from_enforces_allowance_expiry_and_amount() {
         Err(Ok(err(Error::AllowanceExpired)))
     );
 }
+
+#[test]
+fn hybrid_pq_mint_auth_replay_protection_and_cost_profile() {
+    use tessera_common::post_quantum::{
+        self, HybridPqProof, MlDsaOracleAttestation, SecurityLevel, VerificationMode,
+        ML_DSA_L3_PK_BYTES,
+    };
+
+    let f = Fixture::new(0);
+    let env = &f.env;
+    let token = &f.token;
+    let admin = &f.admin;
+    let recipient = &f.alice;
+    env.ledger().set_sequence_number(50);
+
+    let oracle_sk = SigningKey::from_bytes(&[0x44; 32]);
+    let oracle_pk = BytesN::from_array(env, &oracle_sk.verifying_key().to_bytes());
+    token.configure_pq_oracle(
+        admin,
+        &oracle_pk,
+        &VerificationMode::HybridOracleAttestation,
+    );
+
+    let issuer_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let issuer_pk = BytesN::from_array(env, &issuer_sk.verifying_key().to_bytes());
+    let mut ml_pk = Bytes::new(env);
+    for _ in 0..ML_DSA_L3_PK_BYTES {
+        ml_pk.push_back(0xD3);
+    }
+    let key_hash = token.register_pq_key(admin, &issuer_pk, &ml_pk, &SecurityLevel::L3);
+
+    let mint_amount: i128 = 500_000;
+    let tx_hash = token.pq_mint_tx_hash(recipient, &mint_amount);
+
+    let make_proof = |nonce: u64, expiry: u32| -> HybridPqProof {
+        extern crate alloc;
+        let classical_msg =
+            post_quantum::classical_signing_payload(env, &key_hash, &tx_hash, nonce, expiry);
+        let mut raw_c = alloc::vec![0u8; classical_msg.len() as usize];
+        classical_msg.copy_into_slice(&mut raw_c);
+        let ed25519_signature = BytesN::from_array(env, &issuer_sk.sign(&raw_c).to_bytes());
+
+        let mut attestation = MlDsaOracleAttestation {
+            key_hash: key_hash.clone(),
+            level: SecurityLevel::L3,
+            tx_hash: tx_hash.clone(),
+            nonce,
+            expiry_ledger: expiry,
+            oracle_signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let attest_msg = post_quantum::oracle_attestation_payload(env, &attestation);
+        let mut raw_a = alloc::vec![0u8; attest_msg.len() as usize];
+        attest_msg.copy_into_slice(&mut raw_a);
+        attestation.oracle_signature = BytesN::from_array(env, &oracle_sk.sign(&raw_a).to_bytes());
+
+        HybridPqProof {
+            ed25519_signature,
+            attestation,
+        }
+    };
+
+    // Expired attestation fails.
+    let expired = make_proof(1, 49);
+    assert_eq!(
+        token.try_mint_with_pq_auth(admin, recipient, &mint_amount, &expired),
+        Err(Ok(err(Error::PqAttestationExpired)))
+    );
+
+    // Valid L3 hybrid PQ mint succeeds well within Soroban CPU budget.
+    let proof = make_proof(1, 200);
+    env.cost_estimate().budget().reset_unlimited();
+    token.mint_with_pq_auth(admin, recipient, &mint_amount, &proof);
+    let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    assert!(
+        cpu < 10_000_000,
+        "mint_with_pq_auth used {cpu} CPU instructions"
+    );
+    assert_eq!(token.balance(recipient), mint_amount);
+
+    // Replay with the same nonce is rejected.
+    assert_eq!(
+        token.try_mint_with_pq_auth(admin, recipient, &mint_amount, &proof),
+        Err(Ok(err(Error::PqReplayDetected)))
+    );
+}

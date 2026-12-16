@@ -8,6 +8,7 @@ pub mod types;
 
 pub use coordinator::MpcCoordinator;
 pub use crypto::dkg::DistributedKeyGenerator;
+pub use crypto::pq_attestation::{AttestationLevel, MlDsaAttestationRequest};
 pub use crypto::signing::verify_threshold_signature;
 pub use crypto::view_key::{
     compute_partial_decryption, encrypt_audit_amount, threshold_decrypt_amount,

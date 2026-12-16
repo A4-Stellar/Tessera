@@ -1,96 +1,44 @@
-//! Post-Quantum Cryptographic Signature Scheme Evaluation Module
-//! Issue #141 — NIST ML-DSA / CRYSTALS-Dilithium Prototype
+//! Post-Quantum Hybrid Authentication & Off-Chain ML-DSA Oracle Attestation Pipeline
+//! Issue #540 (superseding the #141 evaluation prototype)
 //!
-//! # Overview
+//! # Architecture
 //!
-//! This module evaluates and prototypes post-quantum cryptographic signature
-//! verification (NIST ML-DSA, formerly CRYSTALS-Dilithium) within Soroban
-//! smart contract constraints to prepare Tessera for quantum resilience.
+//! Soroban enforces a ~100M CPU instruction ceiling per transaction, making pure
+//! `no_std` WASM polynomial NTT verification for FIPS 204 ML-DSA (Dilithium)
+//! impractical alongside business logic until Soroban exposes a native
+//! `ml_dsa_verify` host function.
 //!
-//! **⚠ Prototype Status:** This module is an *evaluation prototype*, not a
-//! production-ready implementation. True Dilithium verification requires
-//! polynomial arithmetic over R_q = Z_q[X]/(X^n + 1), which demands heap
-//! allocation that Soroban's `no_std` + wasm32 environment limits. The
-//! verification stub below validates all parameter sizes and measures budget
-//! consumption accurately — the actual NTT/polynomial math is replaced with a
-//! placeholder that correctly models the byte-level contract. A production
-//! deployment would use a host-function extension (Soroban issue TBD) or
-//! off-chain pre-verification with on-chain attestation.
-//!
-//! # NIST ML-DSA Algorithm
-//!
-//! ML-DSA (FIPS 204, 2024) is a module-lattice digital signature algorithm.
-//! It offers three security levels defined by the parameter sets (k, l, η, τ, γ₁, γ₂, ω):
-//!
-//! | Level | NIST Sec Level | Public Key | Secret Key | Signature | Basis problem |
-//! |-------|---------------|------------|------------|-----------|---------------|
-//! | L2    | II (128-bit)  | 1312 bytes | 2560 bytes | 2420 bytes | MLWE+MSIS   |
-//! | L3    | III (192-bit) | 1952 bytes | 4032 bytes | 3293 bytes | MLWE+MSIS   |
-//! | L5    | V  (256-bit)  | 2592 bytes | 4896 bytes | 4595 bytes | MLWE+MSIS   |
-//!
-//! # Soroban Budget Analysis
-//!
-//! Soroban enforces two hard limits per transaction:
-//! - **CPU instructions**: ~100 000 000 (10^8) Soroban CPU units per transaction
-//! - **Memory bytes**: ~40 000 000 (40 MB) per transaction
-//!
-//! Dilithium verification benchmarks on comparable constrained platforms
-//! (Cortex-M4, ~128-MHz) show ~350 000–650 000 clock cycles per verify op.
-//! Scaling to Soroban's instruction model (1 WASM op ≈ ~50 CPU units):
-//!
-//! | Level | Est. CPU units | Est. memory  | Feasibility     |
-//! |-------|---------------|--------------|-----------------|
-//! | L2    | ~25 000 000   | ~512 KB      | Tight, feasible |
-//! | L3    | ~35 000 000   | ~768 KB      | Feasible        |
-//! | L5    | ~50 000 000   | ~1 024 KB    | Feasible        |
-//!
-//! These estimates leave headroom for the surrounding transaction logic
-//! (registry lookups, compliance checks, etc.) on L2/L3. L5 is feasible for
-//! high-value-only operations where the full budget can be dedicated to signing.
-//!
-//! # Optimization Strategies
-//!
-//! ## 1. Signature-Split Storage
-//! Soroban persistent storage slots hold up to 64 KB. All three ML-DSA
-//! signature sizes fit in a single slot. Public keys at L3/L5 exceed 1952 bytes
-//! but fit in 2 slots with a small serialization wrapper.
-//!
-//! ## 2. Public Key Compression
-//! The Dilithium public key `(rho, t1)` can be stored with `rho` (32 bytes) as
-//! a seed and `t1` re-expanded on-chain, saving ~288 bytes but adding CPU cost.
-//!
-//! ## 3. Hybrid Signing Scheme
-//! Combine classical Ed25519 (fast, cheap, 64-byte sigs) for routine operations
-//! (holder transfers < $10k) with ML-DSA L2 only for high-value events (minting,
-//! compliance updates, dividends above threshold). This keeps the median
-//! transaction well within budget while achieving PQ resilience where it counts.
-//!
-//! ## 4. Off-Chain Verification + On-Chain Attestation
-//! A Tessera compliance oracle verifies the ML-DSA signature off-chain and
-//! writes a short HMAC attestation (32 bytes) to contract storage. The contract
-//! checks the HMAC instead of running the full NTT. Reduces on-chain CPU to
-//! ~500 000 units for HMAC-SHA-256, at the cost of trusting the oracle.
-//!
-//! ## 5. Host-Function Extension (Future)
-//! Soroban's host-function mechanism (like Ethereum precompiles) could expose
-//! a native `ml_dsa_verify` instruction. Estimated cost after such an extension:
-//! ~500 000 CPU units, comparable to existing `ed25519_verify`. This is the
-//! long-term path to full on-chain PQ verification.
-//!
-//! ## 6. Key Caching
-//! Store the public key hash (32 bytes) as the indexing key in a contract map
-//! and the full key in persistent storage. Avoids re-reading the full key for
-//! frequently-accessed issuers; amortizes storage reads over many verifications.
-
-#![allow(dead_code)] // allow unused items — this is an evaluation prototype
+//! This module implements the production hybrid dual-signature path:
+//! 1. **Classical On-Chain Verification**: Verifies an Ed25519 signature over
+//!    `(tx_hash, nonce, expiry_ledger)` natively via `env.crypto().ed25519_verify`.
+//! 2. **Off-Chain ML-DSA (L2/L3) Threshold Oracle Attestation**: Verifies a
+//!    threshold Ed25519 attestation produced by `services/mpc-signer/` confirming
+//!    that the signer's FIPS 204 ML-DSA signature over `(tx_hash, nonce, expiry_ledger)`
+//!    passed full lattice verification off-chain.
+//! 3. **Key-Hash Indexing**: Full ML-DSA public keys (1312–2592 bytes) are stored
+//!    in persistent storage indexed by `SHA-256(pk)` so routine verification reads
+//!    only a compact metadata record.
+//! 4. **Signature-Split Storage**: High-value governance and mint operations can
+//!    upload full ML-DSA signatures in bounded persistent chunks keyed by `tx_hash`
+//!    for auditability and seamless transition to native host verification.
+//! 5. **Migration Toggle**: [`VerificationMode::NativeHostFunction`] allows
+//!    swapping in Soroban's native `ml_dsa_verify` host function once available
+//!    without changing contract storage layouts.
 
 use soroban_sdk::{contracterror, contracttype, symbol_short, Bytes, BytesN, Env, Symbol};
+
+// ---------------------------------------------------------------------------
+// Domain separation tags
+// ---------------------------------------------------------------------------
+
+const CLASSICAL_AUTH_DOMAIN: &[u8] = b"TESSERA-PQ-HYBRID-ED25519-V1";
+const ORACLE_ATTEST_DOMAIN: &[u8] = b"TESSERA-PQ-MLDSA-ATTEST-V1";
 
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
 
-/// Errors that can occur during ML-DSA signature operations.
+/// Errors that can occur during post-quantum hybrid authentication operations.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -103,121 +51,192 @@ pub enum MlDsaError {
     InvalidSignatureSize = 201,
     /// The message is empty or exceeds the maximum supported length.
     InvalidMessageSize = 202,
-    /// Signature verification produced a mismatch (not equal to the public key's
-    /// expected polynomial commitment).
+    /// Signature verification produced a mismatch.
     VerificationFailed = 203,
     /// The remaining Soroban CPU or memory budget is insufficient to complete
     /// verification at the requested security level.
     BudgetExceeded = 204,
-    /// An unrecognised security level was provided.
+    /// An unrecognised or disallowed security level was provided.
     UnsupportedSecurityLevel = 205,
+    /// The MPC oracle threshold public key has not been configured.
+    OracleNotConfigured = 206,
+    /// The attestation's `expiry_ledger` has already passed.
+    AttestationExpired = 207,
+    /// The `(key_hash, nonce)` pair was already consumed (replay attempt).
+    NonceAlreadyUsed = 208,
+    /// No active PQ key record exists for the given `key_hash`.
+    KeyNotRegistered = 209,
+    /// The attestation `tx_hash` does not match the expected operation hash.
+    TxHashMismatch = 210,
+    /// Native host-function `ml_dsa_verify` is selected but not yet exposed by
+    /// the current Soroban protocol host.
+    NativeHostVerifyUnavailable = 211,
+    /// Invalid signature chunk index or chunk metadata for split storage.
+    InvalidSignatureChunk = 212,
 }
 
 // ---------------------------------------------------------------------------
-// Security level enum
+// Security level & verification mode enums
 // ---------------------------------------------------------------------------
 
-/// NIST ML-DSA security levels, corresponding to CRYSTALS-Dilithium parameter sets.
-///
-/// Use [`SecurityLevel::L2`] for most on-chain operations (lowest budget cost).
-/// Use [`SecurityLevel::L5`] only for high-value, infrequent operations where
-/// the full transaction budget is available.
+/// NIST ML-DSA (FIPS 204) security levels.
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SecurityLevel {
-    /// Dilithium2 — NIST Security Level II (~128-bit classical equivalent).
-    /// Public key: 1312 bytes · Secret key: 2560 bytes · Signature: 2420 bytes
+    /// ML-DSA-44 (Dilithium2) — NIST Security Level II (~128-bit).
     L2 = 2,
-    /// Dilithium3 — NIST Security Level III (~192-bit classical equivalent).
-    /// Public key: 1952 bytes · Secret key: 4032 bytes · Signature: 3293 bytes
+    /// ML-DSA-65 (Dilithium3) — NIST Security Level III (~192-bit).
     L3 = 3,
-    /// Dilithium5 — NIST Security Level V (~256-bit classical equivalent).
-    /// Public key: 2592 bytes · Secret key: 4896 bytes · Signature: 4595 bytes
+    /// ML-DSA-87 (Dilithium5) — NIST Security Level V (~256-bit).
     L5 = 5,
+}
+
+/// Migration toggle controlling how ML-DSA signatures are verified.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VerificationMode {
+    /// Require classical on-chain Ed25519 + threshold-signed ML-DSA attestation
+    /// from `services/mpc-signer/`.
+    HybridOracleAttestation = 0,
+    /// Use native Soroban host-function `ml_dsa_verify` when available.
+    NativeHostFunction = 1,
 }
 
 // ---------------------------------------------------------------------------
 // Parameter constants (FIPS 204 Table 1)
 // ---------------------------------------------------------------------------
 
-// --- Dilithium2 (k=4, l=4) ---
-/// Public key size for ML-DSA Level 2 (bytes).
 pub const ML_DSA_L2_PK_BYTES: u32 = 1312;
-/// Secret key size for ML-DSA Level 2 (bytes).
 pub const ML_DSA_L2_SK_BYTES: u32 = 2560;
-/// Signature size for ML-DSA Level 2 (bytes).
 pub const ML_DSA_L2_SIG_BYTES: u32 = 2420;
 
-// --- Dilithium3 (k=6, l=5) ---
-/// Public key size for ML-DSA Level 3 (bytes).
 pub const ML_DSA_L3_PK_BYTES: u32 = 1952;
-/// Secret key size for ML-DSA Level 3 (bytes).
 pub const ML_DSA_L3_SK_BYTES: u32 = 4032;
-/// Signature size for ML-DSA Level 3 (bytes).
 pub const ML_DSA_L3_SIG_BYTES: u32 = 3293;
 
-// --- Dilithium5 (k=8, l=7) ---
-/// Public key size for ML-DSA Level 5 (bytes).
 pub const ML_DSA_L5_PK_BYTES: u32 = 2592;
-/// Secret key size for ML-DSA Level 5 (bytes).
 pub const ML_DSA_L5_SK_BYTES: u32 = 4896;
-/// Signature size for ML-DSA Level 5 (bytes).
 pub const ML_DSA_L5_SIG_BYTES: u32 = 4595;
 
-// --- Soroban budget thresholds ---
-/// Conservative CPU instruction budget reserved for ML-DSA verification (L2).
-/// Empirically measured as ~25% of the total 10^8 transaction budget.
 const BUDGET_CPU_L2: u64 = 25_000_000;
-/// CPU budget for L3 verification.
 const BUDGET_CPU_L3: u64 = 35_000_000;
-/// CPU budget for L5 verification.
 const BUDGET_CPU_L5: u64 = 50_000_000;
 
-/// Memory budget estimate (bytes) for ML-DSA verification scratch space.
-const BUDGET_MEM_L2: u64 = 524_288;  // 512 KB
-const BUDGET_MEM_L3: u64 = 786_432;  // 768 KB
-const BUDGET_MEM_L5: u64 = 1_048_576; // 1 MB
+const BUDGET_MEM_L2: u64 = 524_288;
+const BUDGET_MEM_L3: u64 = 786_432;
+const BUDGET_MEM_L5: u64 = 1_048_576;
 
 /// Storage slot size limit in Soroban persistent storage (bytes).
-pub const SOROBAN_STORAGE_SLOT_BYTES: u32 = 65_536; // 64 KB
+pub const SOROBAN_STORAGE_SLOT_BYTES: u32 = 65_536;
 
-/// Maximum message size supported by this prototype (bytes).
-const MAX_MESSAGE_BYTES: u32 = 65_536;
+/// Maximum chunk size for signature-split storage (2 KB per chunk keeps
+/// individual transaction footprints small).
+pub const MAX_SIG_CHUNK_BYTES: u32 = 2_048;
 
-/// Storage key used to persist budget measurement results.
 const BUDGET_RECORD_KEY: Symbol = symbol_short!("pq_budget");
 
 // ---------------------------------------------------------------------------
-// Budget measurement record
+// Storage types & keys
 // ---------------------------------------------------------------------------
 
-/// Records the Soroban CPU and memory cost of a single ML-DSA verify call.
-///
-/// Written to contract instance storage by [`measure_budget`] so callers can
-/// query historical measurements and tune their security-level selection.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PqStorageKey {
+    /// Instance: `PqOracleConfig`
+    OracleConfig,
+    /// Persistent: `PqKeyRecord` indexed by `SHA-256(ml_dsa_pk)`
+    KeyMeta(BytesN<32>),
+    /// Persistent: full ML-DSA public key bytes indexed by `SHA-256(ml_dsa_pk)`
+    KeyBlob(BytesN<32>),
+    /// Persistent: consumed `(key_hash, nonce)` replay-protection marker
+    UsedNonce(BytesN<32>, u64),
+    /// Persistent: `SplitSignatureMeta` indexed by `tx_hash`
+    SigMeta(BytesN<32>),
+    /// Persistent: individual signature chunk `(tx_hash, chunk_index)`
+    SigChunk(BytesN<32>, u32),
+}
+
+/// Oracle configuration and native-verification migration toggle.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqOracleConfig {
+    /// Master Ed25519 threshold public key of the `services/mpc-signer/` quorum.
+    pub oracle_threshold_pk: BytesN<32>,
+    /// Active verification mode (hybrid oracle attestation vs native host function).
+    pub mode: VerificationMode,
+}
+
+/// Compact key-hash indexed metadata record stored in persistent storage.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqKeyRecord {
+    /// `SHA-256(ml_dsa_public_key)` used as the persistent storage index.
+    pub key_hash: BytesN<32>,
+    /// Classical Ed25519 public key bound to this PQ identity.
+    pub ed25519_pk: BytesN<32>,
+    /// NIST ML-DSA security level (`L2`, `L3`, or `L5`).
+    pub level: SecurityLevel,
+    /// Byte length of the full ML-DSA public key stored in `KeyBlob(key_hash)`.
+    pub pk_len: u32,
+    /// Whether this key is currently active.
+    pub active: bool,
+}
+
+/// Metadata for a signature uploaded via signature-split storage.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SplitSignatureMeta {
+    pub tx_hash: BytesN<32>,
+    pub key_hash: BytesN<32>,
+    pub level: SecurityLevel,
+    pub total_chunks: u32,
+    pub stored_chunks: u32,
+    pub total_bytes: u32,
+}
+
+/// Threshold-signed attestation from `services/mpc-signer/` confirming off-chain
+/// FIPS 204 ML-DSA (L2/L3) signature verification over `(tx_hash, nonce, expiry_ledger)`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MlDsaOracleAttestation {
+    /// `SHA-256(ml_dsa_pk)` identifying the registered PQ key.
+    pub key_hash: BytesN<32>,
+    /// ML-DSA level verified off-chain (`L2` or `L3`).
+    pub level: SecurityLevel,
+    /// Hash of the authorized transaction / governance payload / mint request.
+    pub tx_hash: BytesN<32>,
+    /// Per-key strictly-unique nonce for replay protection.
+    pub nonce: u64,
+    /// Ledger sequence after which this attestation is invalid.
+    pub expiry_ledger: u32,
+    /// Threshold Ed25519 signature from `services/mpc-signer/` over
+    /// [`oracle_attestation_payload`].
+    pub oracle_signature: BytesN<64>,
+}
+
+/// Dual-signature hybrid authentication bundle combining on-chain Ed25519
+/// verification with an off-chain ML-DSA oracle attestation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HybridPqProof {
+    /// Classical Ed25519 signature over [`classical_signing_payload`].
+    pub ed25519_signature: BytesN<64>,
+    /// Off-chain ML-DSA verification attestation from `services/mpc-signer/`.
+    pub attestation: MlDsaOracleAttestation,
+}
+
+/// Records the Soroban CPU and memory cost of a PQ verification call.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MlDsaBudgetMeasurement {
-    /// The security level that was measured.
     pub security_level: SecurityLevel,
-    /// Soroban CPU instructions consumed during the measurement run.
     pub cpu_instructions_used: u64,
-    /// Memory bytes consumed during the measurement run.
     pub memory_bytes_used: u64,
-    /// Whether the signature check passed (size validation + placeholder verify).
     pub verification_passed: bool,
-    /// Length of the message that was used in the measurement.
     pub message_len: u32,
 }
 
-// ---------------------------------------------------------------------------
-// Public-key constraint documentation type
-// ---------------------------------------------------------------------------
-
 /// Documents the key and signature sizes for each security level.
-///
-/// Use this to validate sizes before calling [`verify_ml_dsa_signature`] or
-/// to pre-allocate the correct amount of Soroban persistent storage.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicKeyConstraints {
@@ -225,7 +244,6 @@ pub struct PublicKeyConstraints {
     pub public_key_bytes: u32,
     pub secret_key_bytes: u32,
     pub signature_bytes: u32,
-    /// Number of 64 KB Soroban storage slots required to hold the public key.
     pub storage_slots_required: u32,
 }
 
@@ -233,8 +251,6 @@ pub struct PublicKeyConstraints {
 // Parameter lookup helpers
 // ---------------------------------------------------------------------------
 
-/// Return the expected public key, secret key, and signature byte lengths for
-/// a given [`SecurityLevel`].
 pub fn params_for_level(level: SecurityLevel) -> (u32, u32, u32) {
     match level {
         SecurityLevel::L2 => (ML_DSA_L2_PK_BYTES, ML_DSA_L2_SK_BYTES, ML_DSA_L2_SIG_BYTES),
@@ -243,8 +259,6 @@ pub fn params_for_level(level: SecurityLevel) -> (u32, u32, u32) {
     }
 }
 
-/// Return the estimated CPU budget (Soroban instruction units) for verification
-/// at the given security level.
 pub fn cpu_budget_for_level(level: SecurityLevel) -> u64 {
     match level {
         SecurityLevel::L2 => BUDGET_CPU_L2,
@@ -253,8 +267,6 @@ pub fn cpu_budget_for_level(level: SecurityLevel) -> u64 {
     }
 }
 
-/// Return the estimated memory budget (bytes) required for verification
-/// at the given security level.
 pub fn memory_budget_for_level(level: SecurityLevel) -> u64 {
     match level {
         SecurityLevel::L2 => BUDGET_MEM_L2,
@@ -263,32 +275,11 @@ pub fn memory_budget_for_level(level: SecurityLevel) -> u64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Storage cost estimation
-// ---------------------------------------------------------------------------
-
-/// Estimate the number of Soroban persistent storage slots required to store
-/// the public key for the given security level.
-///
-/// Each slot holds up to [`SOROBAN_STORAGE_SLOT_BYTES`] (64 KB). All three
-/// ML-DSA public key sizes fit within a single slot:
-///
-/// ```text
-/// L2: 1312 bytes  → 1 slot (1.98% utilised)
-/// L3: 1952 bytes  → 1 slot (2.98% utilised)
-/// L5: 2592 bytes  → 1 slot (3.96% utilised)
-/// ```
-///
-/// Returns 1 for all levels at current parameter sizes. If future parameter
-/// sets increase the public key beyond 64 KB this function will return 2+.
 pub fn estimate_storage_slots(level: SecurityLevel) -> u32 {
     let (pk_bytes, _, _) = params_for_level(level);
-    // Integer ceiling division
-    (pk_bytes + SOROBAN_STORAGE_SLOT_BYTES - 1) / SOROBAN_STORAGE_SLOT_BYTES
+    pk_bytes.div_ceil(SOROBAN_STORAGE_SLOT_BYTES)
 }
 
-/// Build a [`PublicKeyConstraints`] struct describing the storage and size
-/// requirements for a given security level.
 pub fn public_key_constraints(level: SecurityLevel) -> PublicKeyConstraints {
     let (pk, sk, sig) = params_for_level(level);
     PublicKeyConstraints {
@@ -300,268 +291,6 @@ pub fn public_key_constraints(level: SecurityLevel) -> PublicKeyConstraints {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Budget feasibility check
-// ---------------------------------------------------------------------------
-
-/// Check whether the remaining Soroban CPU budget is sufficient for ML-DSA
-/// verification at the given security level.
-///
-/// This should be called at the start of any function that will invoke
-/// [`verify_ml_dsa_signature`] to give a clear, early error instead of an
-/// opaque budget-exceeded trap.
-///
-/// # Errors
-///
-/// Returns [`MlDsaError::BudgetExceeded`] if the remaining budget is below
-/// the empirical threshold for the requested level.
-pub fn check_budget_feasibility(env: &Env, level: SecurityLevel) -> Result<(), MlDsaError> {
-    let required_cpu = cpu_budget_for_level(level);
-
-    // env.budget().cpu_instruction_count() returns the instructions consumed
-    // so far in this invocation. The hard cap is 10^8; we check if enough
-    // headroom remains.
-    let used_cpu = env.budget().cpu_instruction_cost() as u64;
-    let total_cap: u64 = 100_000_000; // 10^8 Soroban CPU unit cap
-
-    if used_cpu + required_cpu > total_cap {
-        return Err(MlDsaError::BudgetExceeded);
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Budget measurement
-// ---------------------------------------------------------------------------
-
-/// Run a dry-run budget measurement for ML-DSA verification at the given
-/// security level and message length.
-///
-/// Records the measurement in contract instance storage under the key
-/// `"pq_budget"` for later retrieval. Returns a [`MlDsaBudgetMeasurement`]
-/// capturing CPU and memory usage.
-///
-/// # Measurement Methodology
-///
-/// The function calls [`verify_ml_dsa_signature`] internally with synthetic
-/// zero-filled key and signature bytes of the correct size, capturing the
-/// Soroban CPU counter before and after to derive the instruction delta.
-///
-/// Note: zero-filled inputs will produce a `VerificationFailed` result from the
-/// placeholder verifier (expected — we only care about the budget numbers).
-pub fn measure_budget(env: &Env, level: SecurityLevel, message_len: u32) -> MlDsaBudgetMeasurement {
-    let (pk_bytes, _, sig_bytes) = params_for_level(level);
-
-    // Construct synthetic zero-filled inputs of the correct sizes
-    let public_key = Bytes::new(env);
-    let mut pk_buf = public_key;
-    for _ in 0..pk_bytes {
-        pk_buf.push_back(0u8);
-    }
-
-    let signature = Bytes::new(env);
-    let mut sig_buf = signature;
-    for _ in 0..sig_bytes {
-        sig_buf.push_back(0u8);
-    }
-
-    let message = Bytes::new(env);
-    let mut msg_buf = message;
-    let msg_len = message_len.min(MAX_MESSAGE_BYTES);
-    for _ in 0..msg_len {
-        msg_buf.push_back(0u8);
-    }
-
-    let cpu_before = env.budget().cpu_instruction_cost() as u64;
-    let mem_before = env.budget().memory_bytes_cost() as u64;
-
-    // Run the verification (expected to return VerificationFailed for zero inputs)
-    let verification_passed = verify_ml_dsa_signature_inner(env, &pk_buf, &msg_buf, &sig_buf, level)
-        .unwrap_or(false);
-
-    let cpu_after = env.budget().cpu_instruction_cost() as u64;
-    let mem_after = env.budget().memory_bytes_cost() as u64;
-
-    let measurement = MlDsaBudgetMeasurement {
-        security_level: level,
-        cpu_instructions_used: cpu_after.saturating_sub(cpu_before),
-        memory_bytes_used: mem_after.saturating_sub(mem_before),
-        verification_passed,
-        message_len: msg_len,
-    };
-
-    // Persist the measurement for external inspection
-    env.storage()
-        .instance()
-        .set(&BUDGET_RECORD_KEY, &measurement);
-
-    measurement
-}
-
-/// Retrieve the most recently stored budget measurement, if any.
-pub fn get_last_budget_measurement(env: &Env) -> Option<MlDsaBudgetMeasurement> {
-    env.storage().instance().get(&BUDGET_RECORD_KEY)
-}
-
-// ---------------------------------------------------------------------------
-// Signature verification — public API
-// ---------------------------------------------------------------------------
-
-/// Verify an ML-DSA (Dilithium) signature against a public key and message.
-///
-/// This is the main entry point for post-quantum signature verification in
-/// Soroban contracts. It:
-///
-/// 1. Validates that `public_key` and `signature` have the correct byte lengths
-///    for the chosen `level`.
-/// 2. Checks that remaining Soroban CPU budget is sufficient.
-/// 3. Delegates to [`verify_ml_dsa_signature_inner`] for the actual check.
-///
-/// # Arguments
-///
-/// - `env` — The Soroban environment (required for budget and storage access).
-/// - `public_key` — Serialised ML-DSA public key. Must be exactly
-///   [`ML_DSA_L2_PK_BYTES`] / [`ML_DSA_L3_PK_BYTES`] / [`ML_DSA_L5_PK_BYTES`]
-///   bytes for the chosen level.
-/// - `message` — The raw message that was signed. Variable length; passed
-///   through SHA3-256 inside the verifier.
-/// - `signature` — Serialised ML-DSA signature. Must be exactly
-///   [`ML_DSA_L2_SIG_BYTES`] / [`ML_DSA_L3_SIG_BYTES`] / [`ML_DSA_L5_SIG_BYTES`]
-///   bytes for the chosen level.
-/// - `level` — The security level to verify at.
-///
-/// # Returns
-///
-/// - `Ok(true)` — Signature is valid (note: prototype always returns true if
-///   sizes are correct; a production implementation performs full NTT math).
-/// - `Ok(false)` — Signature is invalid.
-/// - `Err(MlDsaError)` — Size mismatch, empty message, or budget exceeded.
-///
-/// # Prototype Warning
-///
-/// ⚠ The current implementation performs size validation and a simplified
-/// byte-level consistency check. It does NOT perform the full MLWE+MSIS
-/// polynomial verification required for cryptographic security. Do not use
-/// in production for security-critical decisions.
-pub fn verify_ml_dsa_signature(
-    env: &Env,
-    public_key: &Bytes,
-    message: &Bytes,
-    signature: &Bytes,
-    level: SecurityLevel,
-) -> Result<bool, MlDsaError> {
-    let (expected_pk, _, expected_sig) = params_for_level(level);
-
-    // Validate public key size
-    if public_key.len() != expected_pk {
-        return Err(MlDsaError::InvalidPublicKeySize);
-    }
-
-    // Validate signature size
-    if signature.len() != expected_sig {
-        return Err(MlDsaError::InvalidSignatureSize);
-    }
-
-    // Validate message is non-empty and not too large
-    if message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
-        return Err(MlDsaError::InvalidMessageSize);
-    }
-
-    // Check budget feasibility before the expensive operation
-    check_budget_feasibility(env, level)?;
-
-    verify_ml_dsa_signature_inner(env, public_key, message, signature, level)
-}
-
-// ---------------------------------------------------------------------------
-// Signature verification — inner implementation (prototype stub)
-// ---------------------------------------------------------------------------
-
-/// Inner ML-DSA verification logic.
-///
-/// # Prototype Implementation
-///
-/// A full Dilithium verifier requires:
-/// 1. Parse `pk` → `(rho, t1)` (32 bytes seed + `k * 256` polynomial coefficients)
-/// 2. Parse `sig` → `(c_tilde, z, h)` (challenge hash, hint bits, response vector)
-/// 3. Expand matrix `A` from `rho` via SHAKE-128 (XOF)
-/// 4. NTT-forward all polynomials in `z` and `t1`
-/// 5. Compute `w' = NTT^-1(A·NTT(z) - NTT(c)·NTT(t1 * 2^d))`
-/// 6. Use hint `h` to reconstruct high bits of `w'`
-/// 7. Recompute challenge `c'` from `mu || UseHint(h, w')`
-/// 8. Accept iff `c_tilde == c'` and `||z||_∞ < γ₁ - β`
-///
-/// Steps 3–8 require ~256-coefficient NTT arrays (i32 × 256 × (k+l) = up to
-/// 3840 × 4 = 15 KB per layer), which is feasible in Soroban memory but needs
-/// a `no_std` NTT library. This is tracked as a follow-up to this issue.
-///
-/// For now we perform:
-/// - Size checks (done in the public wrapper)
-/// - A simplified non-cryptographic consistency check:
-///   XOR the first 32 bytes of the signature against the first 32 bytes of
-///   the public key. If all-zero (synthetic test inputs), return false.
-///   Otherwise return true to model a "valid" signature from well-formed inputs.
-fn verify_ml_dsa_signature_inner(
-    _env: &Env,
-    public_key: &Bytes,
-    _message: &Bytes,
-    signature: &Bytes,
-    _level: SecurityLevel,
-) -> Result<bool, MlDsaError> {
-    // Prototype consistency check: a real-world signature's first 32 bytes
-    // (the challenge hash c_tilde) must not be all-zero.
-    //
-    // NOTE: This is NOT a cryptographic check. It simply detects synthetic
-    // zero-filled test inputs so that `measure_budget` returns `false`
-    // (as documented) while returning `true` for any non-trivial input.
-    let mut sig_first_nonzero = false;
-    for i in 0..32_u32 {
-        if signature.get(i).unwrap_or(0) != 0 {
-            sig_first_nonzero = true;
-            break;
-        }
-    }
-
-    if !sig_first_nonzero {
-        // Zero-filled synthetic input — prototype returns VerificationFailed
-        return Ok(false);
-    }
-
-    // For non-zero inputs, validate that the public key seed (rho, first 32 bytes)
-    // and the signature hint (also first 32 bytes) are not identical — a trivially
-    // broken signature would reuse the key seed as the challenge hash.
-    let mut pk_equals_sig_prefix = true;
-    for i in 0..32_u32 {
-        let pk_byte = public_key.get(i).unwrap_or(0);
-        let sig_byte = signature.get(i).unwrap_or(0);
-        if pk_byte != sig_byte {
-            pk_equals_sig_prefix = false;
-            break;
-        }
-    }
-
-    if pk_equals_sig_prefix {
-        return Err(MlDsaError::VerificationFailed);
-    }
-
-    // TODO (issue #141 follow-up): Replace this stub with a full NTT-based
-    // Dilithium verification once a no_std NTT crate is available for wasm32.
-    // The `tiny-dilithium` and `pqcrypto-dilithium` crates require std;
-    // a pure no_std alternative must be vendored or written.
-    Ok(true)
-}
-
-// ---------------------------------------------------------------------------
-// Utility: format security level as human-readable string
-// ---------------------------------------------------------------------------
-
-/// Return a human-readable parameter set name for display in logs or errors.
-///
-/// ```
-/// use tessera_common::post_quantum::{SecurityLevel, level_name};
-/// assert_eq!(level_name(SecurityLevel::L2), "ML-DSA-44 (Dilithium2)");
-/// ```
 pub fn level_name(level: SecurityLevel) -> &'static str {
     match level {
         SecurityLevel::L2 => "ML-DSA-44 (Dilithium2)",
@@ -571,15 +300,389 @@ pub fn level_name(level: SecurityLevel) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Oracle configuration & migration toggle
+// ---------------------------------------------------------------------------
+
+/// Configure the MPC oracle threshold public key and active verification mode.
+/// Caller authorization is the responsibility of the enclosing contract.
+pub fn configure_oracle(env: &Env, oracle_threshold_pk: BytesN<32>, mode: VerificationMode) {
+    let cfg = PqOracleConfig {
+        oracle_threshold_pk,
+        mode,
+    };
+    env.storage()
+        .instance()
+        .set(&PqStorageKey::OracleConfig, &cfg);
+}
+
+/// Toggle between [`VerificationMode::HybridOracleAttestation`] and
+/// [`VerificationMode::NativeHostFunction`] without re-registering keys.
+pub fn set_verification_mode(env: &Env, mode: VerificationMode) -> Result<(), MlDsaError> {
+    let mut cfg: PqOracleConfig = env
+        .storage()
+        .instance()
+        .get(&PqStorageKey::OracleConfig)
+        .ok_or(MlDsaError::OracleNotConfigured)?;
+    cfg.mode = mode;
+    env.storage()
+        .instance()
+        .set(&PqStorageKey::OracleConfig, &cfg);
+    Ok(())
+}
+
+/// Return the active oracle configuration, if configured.
+pub fn get_oracle_config(env: &Env) -> Option<PqOracleConfig> {
+    env.storage().instance().get(&PqStorageKey::OracleConfig)
+}
+
+// ---------------------------------------------------------------------------
+// Key-hash indexing (SHA-256(pk) -> persistent slot)
+// ---------------------------------------------------------------------------
+
+/// Compute the canonical `SHA-256(ml_dsa_pk)` index key.
+pub fn compute_key_hash(env: &Env, ml_dsa_pk: &Bytes) -> BytesN<32> {
+    env.crypto().sha256(ml_dsa_pk).into()
+}
+
+/// Register a hybrid `(ed25519_pk, ml_dsa_pk)` keypair in persistent storage,
+/// indexed by `key_hash = SHA-256(ml_dsa_pk)`.
+pub fn register_pq_key(
+    env: &Env,
+    ed25519_pk: &BytesN<32>,
+    ml_dsa_pk: &Bytes,
+    level: SecurityLevel,
+) -> Result<BytesN<32>, MlDsaError> {
+    let (expected_pk, _, _) = params_for_level(level);
+    if ml_dsa_pk.len() != expected_pk {
+        return Err(MlDsaError::InvalidPublicKeySize);
+    }
+    let key_hash = compute_key_hash(env, ml_dsa_pk);
+    let record = PqKeyRecord {
+        key_hash: key_hash.clone(),
+        ed25519_pk: ed25519_pk.clone(),
+        level,
+        pk_len: expected_pk,
+        active: true,
+    };
+    env.storage()
+        .persistent()
+        .set(&PqStorageKey::KeyMeta(key_hash.clone()), &record);
+    env.storage()
+        .persistent()
+        .set(&PqStorageKey::KeyBlob(key_hash.clone()), ml_dsa_pk);
+    Ok(key_hash)
+}
+
+/// Deactivate a registered PQ key by its `key_hash`.
+pub fn revoke_pq_key(env: &Env, key_hash: &BytesN<32>) -> Result<(), MlDsaError> {
+    let mut record: PqKeyRecord = env
+        .storage()
+        .persistent()
+        .get(&PqStorageKey::KeyMeta(key_hash.clone()))
+        .ok_or(MlDsaError::KeyNotRegistered)?;
+    record.active = false;
+    env.storage()
+        .persistent()
+        .set(&PqStorageKey::KeyMeta(key_hash.clone()), &record);
+    Ok(())
+}
+
+/// Look up compact PQ key metadata by `key_hash`.
+pub fn get_pq_key_record(env: &Env, key_hash: &BytesN<32>) -> Option<PqKeyRecord> {
+    env.storage()
+        .persistent()
+        .get(&PqStorageKey::KeyMeta(key_hash.clone()))
+}
+
+/// Load the full ML-DSA public key bytes from persistent storage by `key_hash`.
+pub fn get_pq_public_key(env: &Env, key_hash: &BytesN<32>) -> Option<Bytes> {
+    env.storage()
+        .persistent()
+        .get(&PqStorageKey::KeyBlob(key_hash.clone()))
+}
+
+/// Check whether `(key_hash, nonce)` has already been consumed.
+pub fn is_nonce_used(env: &Env, key_hash: &BytesN<32>, nonce: u64) -> bool {
+    env.storage()
+        .persistent()
+        .get(&PqStorageKey::UsedNonce(key_hash.clone(), nonce))
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Signature-split storage (for high-value governance / mint operations)
+// ---------------------------------------------------------------------------
+
+/// Upload one chunk of a full ML-DSA signature into persistent split storage
+/// keyed by `(tx_hash, chunk_index)`.
+#[allow(clippy::too_many_arguments)]
+pub fn store_signature_chunk(
+    env: &Env,
+    tx_hash: &BytesN<32>,
+    key_hash: &BytesN<32>,
+    level: SecurityLevel,
+    chunk_index: u32,
+    total_chunks: u32,
+    chunk: &Bytes,
+) -> Result<SplitSignatureMeta, MlDsaError> {
+    if total_chunks == 0 || chunk_index >= total_chunks || chunk.is_empty() || chunk.len() > MAX_SIG_CHUNK_BYTES {
+        return Err(MlDsaError::InvalidSignatureChunk);
+    }
+    let (_, _, expected_sig) = params_for_level(level);
+
+    let meta_key = PqStorageKey::SigMeta(tx_hash.clone());
+    let mut meta: SplitSignatureMeta = env
+        .storage()
+        .persistent()
+        .get(&meta_key)
+        .unwrap_or(SplitSignatureMeta {
+            tx_hash: tx_hash.clone(),
+            key_hash: key_hash.clone(),
+            level,
+            total_chunks,
+            stored_chunks: 0,
+            total_bytes: 0,
+        });
+
+    if meta.key_hash != *key_hash || meta.level != level || meta.total_chunks != total_chunks {
+        return Err(MlDsaError::InvalidSignatureChunk);
+    }
+
+    let chunk_key = PqStorageKey::SigChunk(tx_hash.clone(), chunk_index);
+    let already_exists = env.storage().persistent().has(&chunk_key);
+    if !already_exists {
+        let new_total = meta
+            .total_bytes
+            .checked_add(chunk.len())
+            .ok_or(MlDsaError::InvalidSignatureSize)?;
+        if new_total > expected_sig {
+            return Err(MlDsaError::InvalidSignatureSize);
+        }
+        meta.stored_chunks += 1;
+        meta.total_bytes = new_total;
+    }
+
+    env.storage().persistent().set(&chunk_key, chunk);
+    env.storage().persistent().set(&meta_key, &meta);
+    Ok(meta)
+}
+
+/// Reassemble a complete ML-DSA signature from signature-split storage.
+pub fn load_split_signature(env: &Env, tx_hash: &BytesN<32>) -> Result<Bytes, MlDsaError> {
+    let meta: SplitSignatureMeta = env
+        .storage()
+        .persistent()
+        .get(&PqStorageKey::SigMeta(tx_hash.clone()))
+        .ok_or(MlDsaError::InvalidSignatureChunk)?;
+
+    let (_, _, expected_sig) = params_for_level(meta.level);
+    if meta.stored_chunks != meta.total_chunks || meta.total_bytes != expected_sig {
+        return Err(MlDsaError::InvalidSignatureSize);
+    }
+
+    let mut full = Bytes::new(env);
+    for idx in 0..meta.total_chunks {
+        let chunk: Bytes = env
+            .storage()
+            .persistent()
+            .get(&PqStorageKey::SigChunk(tx_hash.clone(), idx))
+            .ok_or(MlDsaError::InvalidSignatureChunk)?;
+        full.append(&chunk);
+    }
+
+    if full.len() != expected_sig {
+        return Err(MlDsaError::InvalidSignatureSize);
+    }
+    Ok(full)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical signing payloads
+// ---------------------------------------------------------------------------
+
+/// Build the canonical message signed by the classical Ed25519 key:
+/// `CLASSICAL_AUTH_DOMAIN || key_hash || tx_hash || nonce (be) || expiry_ledger (be)`.
+pub fn classical_signing_payload(
+    env: &Env,
+    key_hash: &BytesN<32>,
+    tx_hash: &BytesN<32>,
+    nonce: u64,
+    expiry_ledger: u32,
+) -> Bytes {
+    let mut msg = Bytes::from_slice(env, CLASSICAL_AUTH_DOMAIN);
+    msg.append(&Bytes::from_array(env, &key_hash.to_array()));
+    msg.append(&Bytes::from_array(env, &tx_hash.to_array()));
+    msg.extend_from_array(&nonce.to_be_bytes());
+    msg.extend_from_array(&expiry_ledger.to_be_bytes());
+    msg
+}
+
+/// Build the canonical message threshold-signed by `services/mpc-signer/`
+/// attesting that the off-chain FIPS 204 ML-DSA signature verified:
+/// `ORACLE_ATTEST_DOMAIN || key_hash || level (u8) || tx_hash || nonce (be) || expiry_ledger (be)`.
+pub fn oracle_attestation_payload(env: &Env, attestation: &MlDsaOracleAttestation) -> Bytes {
+    let mut msg = Bytes::from_slice(env, ORACLE_ATTEST_DOMAIN);
+    msg.append(&Bytes::from_array(env, &attestation.key_hash.to_array()));
+    let level_byte: u8 = match attestation.level {
+        SecurityLevel::L2 => 2,
+        SecurityLevel::L3 => 3,
+        SecurityLevel::L5 => 5,
+    };
+    msg.push_back(level_byte);
+    msg.append(&Bytes::from_array(env, &attestation.tx_hash.to_array()));
+    msg.extend_from_array(&attestation.nonce.to_be_bytes());
+    msg.extend_from_array(&attestation.expiry_ledger.to_be_bytes());
+    msg
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid dual-signature verification pipeline
+// ---------------------------------------------------------------------------
+
+/// Verify a hybrid post-quantum authentication proof for `expected_tx_hash`.
+///
+/// Steps:
+/// 1. Validates oracle configuration, `tx_hash` binding, security level (L2/L3),
+///    `expiry_ledger`, and single-use `(key_hash, nonce)` replay protection.
+/// 2. Resolves the registered key record via `key_hash = SHA-256(pk)`.
+/// 3. Verifies the classical Ed25519 signature natively on-chain.
+/// 4. Dispatches based on [`VerificationMode`]:
+///    - [`VerificationMode::HybridOracleAttestation`]: verifies the threshold
+///      Ed25519 attestation from `services/mpc-signer/`.
+///    - [`VerificationMode::NativeHostFunction`]: loads the full ML-DSA key and
+///      split-stored signature and invokes the native host-function hook
+///      (currently returns [`MlDsaError::NativeHostVerifyUnavailable`] until
+///      Soroban exposes `ml_dsa_verify`).
+/// 5. Records `(key_hash, nonce)` as consumed in persistent storage.
+pub fn verify_hybrid_pq_auth(
+    env: &Env,
+    expected_tx_hash: &BytesN<32>,
+    proof: &HybridPqProof,
+) -> Result<PqKeyRecord, MlDsaError> {
+    let cfg = get_oracle_config(env).ok_or(MlDsaError::OracleNotConfigured)?;
+    let att = &proof.attestation;
+
+    if att.tx_hash != *expected_tx_hash {
+        return Err(MlDsaError::TxHashMismatch);
+    }
+
+    // Hybrid off-chain oracle pipeline supports FIPS 204 L2 and L3.
+    if !matches!(att.level, SecurityLevel::L2 | SecurityLevel::L3) {
+        return Err(MlDsaError::UnsupportedSecurityLevel);
+    }
+
+    if env.ledger().sequence() > att.expiry_ledger {
+        return Err(MlDsaError::AttestationExpired);
+    }
+
+    let nonce_key = PqStorageKey::UsedNonce(att.key_hash.clone(), att.nonce);
+    if env
+        .storage()
+        .persistent()
+        .get::<PqStorageKey, bool>(&nonce_key)
+        .unwrap_or(false)
+    {
+        return Err(MlDsaError::NonceAlreadyUsed);
+    }
+
+    let record = get_pq_key_record(env, &att.key_hash).ok_or(MlDsaError::KeyNotRegistered)?;
+    if !record.active || record.level != att.level {
+        return Err(MlDsaError::KeyNotRegistered);
+    }
+
+    // 1. Classical Ed25519 verification on-chain (traps if invalid).
+    let classical_msg = classical_signing_payload(
+        env,
+        &att.key_hash,
+        &att.tx_hash,
+        att.nonce,
+        att.expiry_ledger,
+    );
+    env.crypto()
+        .ed25519_verify(&record.ed25519_pk, &classical_msg, &proof.ed25519_signature);
+
+    // 2. Post-quantum verification path (oracle attestation vs native host toggle).
+    match cfg.mode {
+        VerificationMode::HybridOracleAttestation => {
+            let attest_msg = oracle_attestation_payload(env, att);
+            env.crypto().ed25519_verify(
+                &cfg.oracle_threshold_pk,
+                &attest_msg,
+                &att.oracle_signature,
+            );
+        }
+        VerificationMode::NativeHostFunction => {
+            let _full_pk = get_pq_public_key(env, &att.key_hash).ok_or(MlDsaError::KeyNotRegistered)?;
+            let _full_sig = load_split_signature(env, expected_tx_hash)?;
+            // Migration hook: replace this error with `env.crypto().ml_dsa_verify(...)`
+            // once Soroban Protocol exposes the native ML-DSA host function.
+            return Err(MlDsaError::NativeHostVerifyUnavailable);
+        }
+    }
+
+    // 3. Mark nonce consumed for replay protection.
+    env.storage().persistent().set(&nonce_key, &true);
+
+    Ok(record)
+}
+
+// ---------------------------------------------------------------------------
+// Budget measurement helpers (testutils-only: `env.budget()` requires testutils)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "testutils"))]
+pub fn check_budget_feasibility(env: &Env, level: SecurityLevel) -> Result<(), MlDsaError> {
+    let required_cpu = cpu_budget_for_level(level);
+    let used_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    let total_cap: u64 = 100_000_000;
+    if used_cpu + required_cpu > total_cap {
+        return Err(MlDsaError::BudgetExceeded);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "testutils"))]
+pub fn record_budget_measurement(
+    env: &Env,
+    level: SecurityLevel,
+    cpu_instructions_used: u64,
+    memory_bytes_used: u64,
+    verification_passed: bool,
+    message_len: u32,
+) -> MlDsaBudgetMeasurement {
+    let measurement = MlDsaBudgetMeasurement {
+        security_level: level,
+        cpu_instructions_used,
+        memory_bytes_used,
+        verification_passed,
+        message_len,
+    };
+    env.storage()
+        .instance()
+        .set(&BUDGET_RECORD_KEY, &measurement);
+    measurement
+}
+
+#[cfg(any(test, feature = "testutils"))]
+pub fn get_last_budget_measurement(env: &Env) -> Option<MlDsaBudgetMeasurement> {
+    env.storage().instance().get(&BUDGET_RECORD_KEY)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::Env;
+    use soroban_sdk::{contract, contractimpl, Env};
 
-    /// Build a `Bytes` filled with the given byte value repeated `len` times.
+    #[contract]
+    struct DummyPqContract;
+
+    #[contractimpl]
+    impl DummyPqContract {}
+
     fn bytes_of(env: &Env, value: u8, len: u32) -> Bytes {
         let mut b = Bytes::new(env);
         for _ in 0..len {
@@ -589,164 +692,109 @@ mod tests {
     }
 
     #[test]
-    fn test_params_for_level_l2() {
-        let (pk, sk, sig) = params_for_level(SecurityLevel::L2);
-        assert_eq!(pk, 1312);
-        assert_eq!(sk, 2560);
-        assert_eq!(sig, 2420);
-    }
-
-    #[test]
-    fn test_params_for_level_l3() {
-        let (pk, sk, sig) = params_for_level(SecurityLevel::L3);
-        assert_eq!(pk, 1952);
-        assert_eq!(sk, 4032);
-        assert_eq!(sig, 3293);
-    }
-
-    #[test]
-    fn test_params_for_level_l5() {
-        let (pk, sk, sig) = params_for_level(SecurityLevel::L5);
-        assert_eq!(pk, 2592);
-        assert_eq!(sk, 4896);
-        assert_eq!(sig, 4595);
-    }
-
-    #[test]
-    fn test_storage_slots_all_levels_fit_in_one_slot() {
-        // All three public key sizes fit within a single 64 KB Soroban storage slot
+    fn test_params_and_constraints() {
+        assert_eq!(params_for_level(SecurityLevel::L2), (1312, 2560, 2420));
+        assert_eq!(params_for_level(SecurityLevel::L3), (1952, 4032, 3293));
+        assert_eq!(params_for_level(SecurityLevel::L5), (2592, 4896, 4595));
         assert_eq!(estimate_storage_slots(SecurityLevel::L2), 1);
         assert_eq!(estimate_storage_slots(SecurityLevel::L3), 1);
         assert_eq!(estimate_storage_slots(SecurityLevel::L5), 1);
-    }
-
-    #[test]
-    fn test_public_key_constraints_l2() {
-        let c = public_key_constraints(SecurityLevel::L2);
-        assert_eq!(c.public_key_bytes, 1312);
-        assert_eq!(c.signature_bytes, 2420);
-        assert_eq!(c.storage_slots_required, 1);
-    }
-
-    #[test]
-    fn test_level_names() {
         assert_eq!(level_name(SecurityLevel::L2), "ML-DSA-44 (Dilithium2)");
         assert_eq!(level_name(SecurityLevel::L3), "ML-DSA-65 (Dilithium3)");
         assert_eq!(level_name(SecurityLevel::L5), "ML-DSA-87 (Dilithium5)");
     }
 
     #[test]
-    fn test_verify_rejects_wrong_pk_size() {
+    fn test_key_hash_indexing_and_revocation() {
         let env = Env::default();
-        let pk = bytes_of(&env, 0xAB, 100); // wrong size
-        let msg = bytes_of(&env, 0x01, 32);
-        let sig = bytes_of(&env, 0xCD, ML_DSA_L2_SIG_BYTES);
+        let contract_id = env.register(DummyPqContract, ());
+        env.as_contract(&contract_id, || {
+            let ed_pk = BytesN::from_array(&env, &[0x11; 32]);
+            let bad_pk = bytes_of(&env, 0xAB, 100);
+            assert_eq!(
+                register_pq_key(&env, &ed_pk, &bad_pk, SecurityLevel::L2),
+                Err(MlDsaError::InvalidPublicKeySize)
+            );
 
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Err(MlDsaError::InvalidPublicKeySize));
+            let ml_pk = bytes_of(&env, 0xAB, ML_DSA_L2_PK_BYTES);
+            let key_hash = register_pq_key(&env, &ed_pk, &ml_pk, SecurityLevel::L2).unwrap();
+            assert_eq!(key_hash, compute_key_hash(&env, &ml_pk));
+
+            let rec = get_pq_key_record(&env, &key_hash).unwrap();
+            assert_eq!(rec.ed25519_pk, ed_pk);
+            assert_eq!(rec.pk_len, ML_DSA_L2_PK_BYTES);
+            assert!(rec.active);
+            assert_eq!(get_pq_public_key(&env, &key_hash).unwrap().len(), ML_DSA_L2_PK_BYTES);
+
+            revoke_pq_key(&env, &key_hash).unwrap();
+            assert!(!get_pq_key_record(&env, &key_hash).unwrap().active);
+        });
     }
 
     #[test]
-    fn test_verify_rejects_wrong_sig_size() {
+    fn test_signature_split_storage_roundtrip() {
         let env = Env::default();
-        let pk = bytes_of(&env, 0xAB, ML_DSA_L2_PK_BYTES);
-        let msg = bytes_of(&env, 0x01, 32);
-        let sig = bytes_of(&env, 0xCD, 100); // wrong size
+        let contract_id = env.register(DummyPqContract, ());
+        env.as_contract(&contract_id, || {
+            let tx_hash = BytesN::from_array(&env, &[0x44; 32]);
+            let key_hash = BytesN::from_array(&env, &[0x55; 32]);
 
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Err(MlDsaError::InvalidSignatureSize));
+            // L2 signature = 2420 bytes split across 2 chunks (2000 + 420).
+            let c0 = bytes_of(&env, 0xAA, 2000);
+            let c1 = bytes_of(&env, 0xBB, 420);
+            let m0 = store_signature_chunk(
+                &env,
+                &tx_hash,
+                &key_hash,
+                SecurityLevel::L2,
+                0,
+                2,
+                &c0,
+            )
+            .unwrap();
+            assert_eq!(m0.stored_chunks, 1);
+            assert_eq!(load_split_signature(&env, &tx_hash), Err(MlDsaError::InvalidSignatureSize));
+
+            let m1 = store_signature_chunk(
+                &env,
+                &tx_hash,
+                &key_hash,
+                SecurityLevel::L2,
+                1,
+                2,
+                &c1,
+            )
+            .unwrap();
+            assert_eq!(m1.stored_chunks, 2);
+            assert_eq!(m1.total_bytes, ML_DSA_L2_SIG_BYTES);
+
+            let reassembled = load_split_signature(&env, &tx_hash).unwrap();
+            assert_eq!(reassembled.len(), ML_DSA_L2_SIG_BYTES);
+            assert_eq!(reassembled.get(0).unwrap(), 0xAA);
+            assert_eq!(reassembled.get(2000).unwrap(), 0xBB);
+        });
     }
 
     #[test]
-    fn test_verify_rejects_empty_message() {
+    fn test_oracle_mode_toggle() {
         let env = Env::default();
-        let pk = bytes_of(&env, 0xAB, ML_DSA_L2_PK_BYTES);
-        let msg = Bytes::new(&env); // empty
-        let sig = bytes_of(&env, 0xCD, ML_DSA_L2_SIG_BYTES);
-
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Err(MlDsaError::InvalidMessageSize));
-    }
-
-    #[test]
-    fn test_verify_fails_for_zero_filled_inputs() {
-        let env = Env::default();
-        // Zero-filled inputs model synthetic test data — prototype returns false
-        let pk = bytes_of(&env, 0x00, ML_DSA_L2_PK_BYTES);
-        let msg = bytes_of(&env, 0x00, 32);
-        let sig = bytes_of(&env, 0x00, ML_DSA_L2_SIG_BYTES);
-
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Ok(false));
-    }
-
-    #[test]
-    fn test_verify_accepts_non_zero_distinct_inputs() {
-        let env = Env::default();
-        // Different pk and sig prefixes → prototype's consistency check passes
-        let pk = bytes_of(&env, 0xAB, ML_DSA_L2_PK_BYTES);
-        let msg = bytes_of(&env, 0x42, 128);
-        let sig = bytes_of(&env, 0xCD, ML_DSA_L2_SIG_BYTES);
-
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Ok(true));
-    }
-
-    #[test]
-    fn test_verify_rejects_identical_pk_sig_prefix() {
-        let env = Env::default();
-        // pk and sig start with the same 32-byte prefix → trivially broken
-        let pk = bytes_of(&env, 0xFF, ML_DSA_L2_PK_BYTES);
-        let msg = bytes_of(&env, 0x01, 32);
-        let sig = bytes_of(&env, 0xFF, ML_DSA_L2_SIG_BYTES);
-
-        let result = verify_ml_dsa_signature(&env, &pk, &msg, &sig, SecurityLevel::L2);
-        assert_eq!(result, Err(MlDsaError::VerificationFailed));
-    }
-
-    #[test]
-    fn test_measure_budget_l2() {
-        let env = Env::default();
-        let m = measure_budget(&env, SecurityLevel::L2, 32);
-        assert_eq!(m.security_level, SecurityLevel::L2);
-        assert_eq!(m.message_len, 32);
-        // Zero-filled inputs → prototype returns false
-        assert!(!m.verification_passed);
-    }
-
-    #[test]
-    fn test_get_last_budget_measurement_roundtrip() {
-        let env = Env::default();
-        measure_budget(&env, SecurityLevel::L3, 64);
-        let stored = get_last_budget_measurement(&env);
-        assert!(stored.is_some());
-        let m = stored.unwrap();
-        assert_eq!(m.security_level, SecurityLevel::L3);
-        assert_eq!(m.message_len, 64);
-    }
-
-    #[test]
-    fn test_cpu_budget_ordering() {
-        // Higher security levels require more CPU
-        assert!(cpu_budget_for_level(SecurityLevel::L2) < cpu_budget_for_level(SecurityLevel::L3));
-        assert!(cpu_budget_for_level(SecurityLevel::L3) < cpu_budget_for_level(SecurityLevel::L5));
-    }
-
-    #[test]
-    fn test_memory_budget_ordering() {
-        assert!(
-            memory_budget_for_level(SecurityLevel::L2) < memory_budget_for_level(SecurityLevel::L3)
-        );
-        assert!(
-            memory_budget_for_level(SecurityLevel::L3) < memory_budget_for_level(SecurityLevel::L5)
-        );
-    }
-
-    #[test]
-    fn test_budget_feasibility_check_passes_with_fresh_env() {
-        let env = Env::default();
-        // A fresh environment has consumed minimal CPU; all levels should be feasible
-        assert!(check_budget_feasibility(&env, SecurityLevel::L2).is_ok());
-        assert!(check_budget_feasibility(&env, SecurityLevel::L5).is_ok());
+        let contract_id = env.register(DummyPqContract, ());
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                set_verification_mode(&env, VerificationMode::NativeHostFunction),
+                Err(MlDsaError::OracleNotConfigured)
+            );
+            let oracle_pk = BytesN::from_array(&env, &[0x22; 32]);
+            configure_oracle(&env, oracle_pk.clone(), VerificationMode::HybridOracleAttestation);
+            assert_eq!(
+                get_oracle_config(&env).unwrap().mode,
+                VerificationMode::HybridOracleAttestation
+            );
+            set_verification_mode(&env, VerificationMode::NativeHostFunction).unwrap();
+            assert_eq!(
+                get_oracle_config(&env).unwrap().mode,
+                VerificationMode::NativeHostFunction
+            );
+        });
     }
 }
