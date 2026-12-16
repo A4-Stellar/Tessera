@@ -28,6 +28,9 @@ tracing = "0.1"
 bytes = "1"
 futures = "0.3"
 rand = "0.9"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tower = "0.5"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

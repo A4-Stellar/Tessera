@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, BinaryIO, TYPE_CHECKING
 
 import numpy as np
 import polars as pl
@@ -297,3 +299,44 @@ def export_to_notebook(
     lines.append("")
 
     return "\n".join(lines)
+
+
+def from_arrow_stream(
+    asset_id: int,
+    source: str | Path | bytes | bytearray | BinaryIO | Any,
+    *,
+    target: str = "polars",
+) -> Iterator[pl.DataFrame | pd.DataFrame]:
+    """Stream an Arrow IPC stream without converting through JSON.
+
+    ``source`` may be a filesystem path, ``bytes``, or a binary file-like
+    object.  Each yielded frame corresponds to one Arrow RecordBatch.
+    ``target="polars"`` is the default; use ``"pandas"`` for Pandas frames.
+    """
+    if isinstance(asset_id, bool) or not isinstance(asset_id, int) or asset_id < 0:
+        raise ValueError("asset_id must be a non-negative integer")
+    if target not in {"polars", "pandas"}:
+        raise ValueError("target must be 'polars' or 'pandas'")
+
+    if isinstance(source, (str, Path)):
+        stream = pa.ipc.open_stream(str(source))
+        close = None
+    elif isinstance(source, (bytes, bytearray)):
+        stream = pa.ipc.open_stream(pa.BufferReader(bytes(source)))
+        close = None
+    elif hasattr(source, "read"):
+        stream = pa.ipc.open_stream(source)
+        close = getattr(source, "close", None)
+    else:
+        raise TypeError("source must be a path, bytes, or binary file-like object")
+
+    try:
+        for batch in stream:
+            table = pa.Table.from_batches([batch])
+            if target == "polars":
+                yield pl.from_arrow(table)
+            else:
+                yield table.to_pandas()
+    finally:
+        if close is not None:
+            close = None

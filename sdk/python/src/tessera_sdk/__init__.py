@@ -1,4 +1,4 @@
-from .client import AsyncTesseraClient, TesseraClient
+from .client import AsyncPaginator, AsyncTesseraClient, SyncTesseraClient, TesseraClient
 from .exceptions import (
     APIConnectionError,
     APIError,
@@ -43,6 +43,7 @@ __all__ = [
     "ApiErrorBody",
     "Asset",
     "AssetEvents",
+    "AsyncPaginator",
     "AsyncTesseraClient",
     "ComplianceSummary",
     "ConnectionError",
@@ -56,6 +57,7 @@ __all__ = [
     "ResponseError",
     "SparseAsset",
     "Stats",
+    "SyncTesseraClient",
     "TesseraAPIError",
     "TesseraClient",
     "TesseraConnectionError",

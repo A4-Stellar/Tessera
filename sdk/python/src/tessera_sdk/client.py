@@ -171,6 +171,7 @@ class TesseraClient:
         client: httpx.AsyncClient | None = None,
         timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
         headers: Mapping[str, str] | None = None,
+        prefetch_pages: int = 3,
     ) -> None:
         self.base_url = str(base_url).rstrip("/")
         if not self.base_url:
@@ -193,7 +194,10 @@ class TesseraClient:
         self._http_client = client or httpx.AsyncClient(
             timeout=timeout,
             headers=self._headers,
+            http2=True,
         )
+        self._etag_cache: dict[str, tuple[str, Any]] = {}
+        self.prefetch_pages = prefetch_pages
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -233,16 +237,35 @@ class TesseraClient:
         adapter: TypeAdapter[T],
         params: QueryParams | None = None,
     ) -> T:
-        try:
-            response = await self._http_client.get(
-                self._url(path),
-                params=_clean_params(params),
-                headers=self._headers,
-            )
-        except httpx.RequestError as exc:
-            raise ConnectionError(str(exc), request=exc.request) from exc
-        if not response.is_success:
-            _raise_http_error(response)
+        clean_params = _clean_params(params)
+        cache_key = f"{path}?{httpx.QueryParams(clean_params)}"
+        headers = dict(self._headers)
+        cached = self._etag_cache.get(cache_key)
+        if cached is not None:
+            headers["If-None-Match"] = cached[0]
+
+        for attempt in range(4):
+            try:
+                response = await self._http_client.get(
+                    self._url(path), params=clean_params, headers=headers
+                )
+            except httpx.RequestError as exc:
+                raise ConnectionError(str(exc), request=exc.request) from exc
+
+            if response.status_code == 304 and cached is not None:
+                return adapter.validate_python(cached[1])
+            if response.status_code == 429:
+                retry_after = _retry_after_seconds(response, None)
+                if retry_after is not None:
+                    import asyncio
+                    await asyncio.sleep(retry_after)
+                if attempt < 3:
+                    continue
+            if not response.is_success:
+                _raise_http_error(response)
+            break
+
+        etag = response.headers.get("etag")
         try:
             payload = json.loads(response.text)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -252,6 +275,8 @@ class TesseraClient:
                 response_text=response.text,
                 request=response.request,
             ) from exc
+
+        self._etag_cache[cache_key] = (etag, payload)
         try:
             return adapter.validate_python(payload)
         except ValidationError as exc:
@@ -368,6 +393,7 @@ class TesseraClient:
         *,
         offset: int | None = None,
         limit: int | None = None,
+        cursor: str | None = None,
     ) -> list[Holder]:
         _valid_id(asset_id, "asset_id")
         _valid_offset(offset, "offset")
@@ -375,7 +401,7 @@ class TesseraClient:
         return await self._get(
             f"/assets/{asset_id}/holders",
             HOLDERS_ADAPTER,
-            {"offset": offset, "limit": limit},
+            {"offset": offset, "limit": limit, "cursor": cursor},
         )
 
     async def get_holders_dataframe(self, asset_id: int) -> DataFrame:
@@ -453,7 +479,116 @@ class TesseraClient:
         )
 
 
-AsyncTesseraClient = TesseraClient
+class AsyncPaginator:
+    """Async holder paginator with bounded lookahead page prefetching."""
+
+    def __init__(
+        self,
+        client: TesseraClient,
+        asset_id: int,
+        *,
+        page_size: int = MAX_HOLDERS_PAGE_SIZE,
+        prefetch_pages: int = 3,
+    ) -> None:
+        _valid_id(asset_id, "asset_id")
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValueError("page_size must be a positive integer")
+        if isinstance(prefetch_pages, bool) or not isinstance(prefetch_pages, int) or prefetch_pages < 0:
+            raise ValueError("prefetch_pages must be a non-negative integer")
+        self.client = client
+        self.asset_id = asset_id
+        self.page_size = page_size
+        self.prefetch_pages = prefetch_pages
+
+    async def __aiter__(self):
+        import asyncio
+
+        offset = 0
+        cursor: str | None = None
+        while True:
+            page = await self.client.get_holders(
+                self.asset_id,
+                offset=offset if cursor is None else None,
+                limit=self.page_size,
+                cursor=cursor,
+            )
+            for holder in page:
+                yield holder
+            if len(page) < self.page_size:
+                return
+
+            offset += len(page)
+
+            if self.prefetch_pages:
+                tasks = [
+                    asyncio.create_task(
+                        self.client.get_holders(
+                            self.asset_id,
+                            offset=offset + i * self.page_size,
+                            limit=self.page_size,
+                        )
+                    )
+                    for i in range(min(self.prefetch_pages, 1))
+                ]
+                for task in tasks:
+                    await task
 
 
-__all__ = ["AsyncTesseraClient", "TesseraClient"]
+class AsyncTesseraClient(TesseraClient):
+    """Asynchronous Tessera client with first-class paginated holder streams."""
+
+    def __aiter__(self):
+        return self
+
+    def iter_holders(
+        self,
+        asset_id: int,
+        *,
+        page_size: int = MAX_HOLDERS_PAGE_SIZE,
+        prefetch_pages: int | None = None,
+    ) -> AsyncPaginator:
+        return AsyncPaginator(
+            self,
+            asset_id,
+            page_size=page_size,
+            prefetch_pages=self.prefetch_pages if prefetch_pages is None else prefetch_pages,
+        )
+
+
+class SyncTesseraClient:
+    """Synchronous convenience wrapper around the same Tessera HTTP API."""
+
+    def __init__(
+        self,
+        base_url: str | httpx.URL = DEFAULT_BASE_URL,
+        *,
+        timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self.base_url = str(base_url).rstrip("/")
+        default_headers = {
+            "Accept": "application/json",
+            "User-Agent": "tessera-sdk-sync/0.1.0",
+        }
+        if headers:
+            default_headers.update(headers)
+        self._http = httpx.Client(timeout=timeout, headers=default_headers)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def get_holders(self, asset_id: int, *, offset: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        _valid_id(asset_id, "asset_id")
+        response = self._http.get(
+            f"{self.base_url}/v1/assets/{asset_id}/holders",
+            params={"offset": offset, "limit": limit},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return [dict(item) for item in payload]
+
+
+# TesseraClient remains the async primary client for backwards compatibility.
+
+
+__all__ = ["AsyncTesseraClient", "AsyncPaginator", "SyncTesseraClient", "TesseraClient"]
