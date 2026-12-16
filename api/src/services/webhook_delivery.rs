@@ -33,9 +33,58 @@ pub struct Delivery {
     pub attempts: u32,
 }
 
+/// Per-tenant payload transform template using safe field mapping (issue #586).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PayloadTemplate {
+    pub tenant_id: String,
+    pub fields: std::collections::HashMap<String, String>,
+    pub redactions: Vec<String>,
+}
+
+/// Apply safe payload field mapping without arbitrary code execution (issue #586).
+pub fn apply_payload_template(
+    payload: &serde_json::Value,
+    template: &PayloadTemplate,
+) -> Result<serde_json::Value, String> {
+    let mut result = serde_json::json!({});
+
+    for (target_field, source_path) in &template.fields {
+        if let Some(value) = payload.pointer(source_path) {
+            if !template.redactions.contains(target_field) {
+                result[target_field] = value.clone();
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// mTLS client certificate metadata (issue #586).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MtlsCertificate {
+    pub tenant_id: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+/// Webhook delivery history entry for replay (issue #586).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeliveryHistoryEntry {
+    pub delivery_id: String,
+    pub webhook_id: String,
+    pub event_type: String,
+    pub attempt_count: u32,
+    pub last_attempted_at: u64,
+    pub status: DeliveryStatus,
+    pub response_code: Option<u16>,
+}
+
 /// Source of the per-tenant signing key (Vault in production).
 pub trait SigningKeyProvider: Send + Sync {
     fn key_for(&self, tenant_id: &str) -> Option<Vec<u8>>;
+    fn mtls_cert_for(&self, tenant_id: &str) -> Option<MtlsCertificate>;
 }
 
 /// Storage contract for the delivery worker.
@@ -43,6 +92,8 @@ pub trait DeliveryStore: Send + Sync {
     /// Claim up to `limit` pending deliveries (in Postgres: `FOR UPDATE SKIP LOCKED`).
     fn claim_pending(&mut self, limit: usize) -> Vec<Delivery>;
     fn mark(&mut self, id: &str, status: DeliveryStatus);
+    fn history(&self, webhook_id: &str, limit: usize) -> Vec<DeliveryHistoryEntry>;
+    fn replay_from(&mut self, webhook_id: &str, from_ts: u64) -> Vec<Delivery>;
 }
 
 /// Exponential back-off: 30 s, 60 s, 120 s, ... capped at 24 h.
@@ -96,6 +147,28 @@ pub fn delivery_headers(event_type: &str, delivery_id: &str, signature: &str) ->
     ]
 }
 
+/// Bounded replay window to prevent DoS (issue #586).
+pub const MAX_REPLAY_WINDOW_HOURS: u64 = 24;
+
+/// Validate mTLS certificate expiration (issue #586).
+pub fn is_mtls_cert_valid(cert: &MtlsCertificate, now: u64) -> bool {
+    now < cert.expires_at
+}
+
+/// Query deliveries for self-service recovery via GET /v1/webhooks/:id/deliveries (issue #586).
+pub fn filter_delivery_history(
+    all_entries: &[DeliveryHistoryEntry],
+    status_filter: Option<DeliveryStatus>,
+    limit: usize,
+) -> Vec<DeliveryHistoryEntry> {
+    all_entries
+        .iter()
+        .filter(|e| status_filter.is_none() || e.status == status_filter.unwrap())
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +207,61 @@ mod tests {
             names,
             vec!["Content-Type", "X-Tessera-Signature", "X-Tessera-Event-Type", "X-Tessera-Delivery-ID"]
         );
+    }
+
+    #[test]
+    fn payload_template_applies_field_mapping() {
+        let template = PayloadTemplate {
+            tenant_id: "t1".into(),
+            fields: [("user_id".into(), "/user/id".into())]
+                .iter()
+                .cloned()
+                .collect(),
+            redactions: vec![],
+        };
+        let payload = serde_json::json!({ "user": { "id": "alice@example.com" }, "sensitive": "data" });
+        let result = apply_payload_template(&payload, &template).unwrap();
+        assert_eq!(result["user_id"], "alice@example.com");
+        assert!(!result.get("sensitive").is_some());
+    }
+
+    #[test]
+    fn mtls_certificate_expiration_check_works() {
+        let cert = MtlsCertificate {
+            tenant_id: "t1".into(),
+            cert_pem: "".into(),
+            key_pem: "".into(),
+            created_at: 1000,
+            expires_at: 2000,
+        };
+        assert!(is_mtls_cert_valid(&cert, 1500));
+        assert!(!is_mtls_cert_valid(&cert, 2001));
+    }
+
+    #[test]
+    fn filter_delivery_history_respects_status_and_limit() {
+        let entries = vec![
+            DeliveryHistoryEntry {
+                delivery_id: "d1".into(),
+                webhook_id: "w1".into(),
+                event_type: "transfer".into(),
+                attempt_count: 1,
+                last_attempted_at: 1000,
+                status: DeliveryStatus::Delivered,
+                response_code: Some(200),
+            },
+            DeliveryHistoryEntry {
+                delivery_id: "d2".into(),
+                webhook_id: "w1".into(),
+                event_type: "transfer".into(),
+                attempt_count: 3,
+                last_attempted_at: 1100,
+                status: DeliveryStatus::Failed,
+                response_code: Some(500),
+            },
+        ];
+        let filtered = filter_delivery_history(&entries, Some(DeliveryStatus::Delivered), 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].delivery_id, "d1");
     }
 }

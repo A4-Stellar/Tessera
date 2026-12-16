@@ -390,6 +390,44 @@ pub struct DaAnchor {
     pub commitment: String,
 }
 
+/// Batch MMR checkpoint anchoring transaction (issue #589).
+/// Routes MMR root + EigenDA batch binding through mpc-signer for threshold signing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchAnchorRequest {
+    pub ledger_sequence: u32,
+    pub mmr_root: String,
+    pub batch_header_hash: String,
+    pub blob_index: u64,
+    pub timestamp: u64,
+}
+
+/// Result of batch anchor signing via mpc-signer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BatchAnchorSignature {
+    pub request_id: String,
+    pub signature: String,
+    pub soroban_tx_hash: String,
+    pub anchored: bool,
+}
+
+/// Threshold for batch anchoring: collect MMR checkpoints until reaching limits.
+#[derive(Debug, Clone)]
+pub struct BatchAnchorConfig {
+    pub ledger_sequence_threshold: u32,
+    pub checkpoint_count_threshold: usize,
+    pub max_batch_wait_seconds: u64,
+}
+
+impl Default for BatchAnchorConfig {
+    fn default() -> Self {
+        BatchAnchorConfig {
+            ledger_sequence_threshold: 100,
+            checkpoint_count_threshold: 3,
+            max_batch_wait_seconds: 3600,
+        }
+    }
+}
+
 /// Compute the DA anchor for an MMR root without mutating checkpoint state.
 pub fn da_anchor(mmr_root: Hash, batch_header_hash: &str, blob_index: u64) -> DaAnchor {
     let commitment = super::eigenda::da_commitment_hash(&mmr_root, batch_header_hash, blob_index);
@@ -416,27 +454,39 @@ pub struct MmrCheckpoints {
     retention: usize,
     /// DA anchors keyed by MMR leaf index, populated after confirmation.
     da_anchors: BTreeMap<u64, DaAnchor>,
+    /// Batch anchor config and pending checkpoints for threshold-signed anchoring.
+    batch_anchor_config: BatchAnchorConfig,
+    pending_batch: Vec<Checkpoint>,
+    last_batch_time: Option<u64>,
 }
 
 impl Default for MmrCheckpoints {
     fn default() -> Self {
-        Self::new(
+        Self::with_config(
             std::env::var("RWA_MMR_STATE_RETENTION")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_STATE_RETENTION),
+            BatchAnchorConfig::default(),
         )
     }
 }
 
 impl MmrCheckpoints {
     pub fn new(retention: usize) -> Self {
+        Self::with_config(retention, BatchAnchorConfig::default())
+    }
+
+    pub fn with_config(retention: usize, batch_anchor_config: BatchAnchorConfig) -> Self {
         MmrCheckpoints {
             mmr: Mmr::default(),
             by_ledger: BTreeMap::new(),
             states: VecDeque::new(),
             retention,
             da_anchors: BTreeMap::new(),
+            batch_anchor_config,
+            pending_batch: Vec::new(),
+            last_batch_time: None,
         }
     }
 
@@ -499,6 +549,70 @@ impl MmrCheckpoints {
 
     pub fn da_anchor_for(&self, leaf_index: u64) -> Option<&DaAnchor> {
         self.da_anchors.get(&leaf_index)
+    }
+
+    /// Check if batch anchoring threshold is met. Returns batch if ready for signing.
+    pub fn check_batch_ready(&mut self, now: u64) -> Option<Vec<BatchAnchorRequest>> {
+        if self.pending_batch.is_empty() {
+            return None;
+        }
+
+        let time_elapsed = self
+            .last_batch_time
+            .map(|t| now.saturating_sub(t))
+            .unwrap_or(0);
+        let pending_count = self.pending_batch.len();
+        let ledger_span = self
+            .pending_batch
+            .last()
+            .zip(self.pending_batch.first())
+            .map(|(last, first)| last.ledger_sequence.saturating_sub(first.ledger_sequence))
+            .unwrap_or(0);
+
+        let threshold_met = pending_count >= self.batch_anchor_config.checkpoint_count_threshold
+            || ledger_span >= self.batch_anchor_config.ledger_sequence_threshold
+            || time_elapsed >= self.batch_anchor_config.max_batch_wait_seconds;
+
+        if threshold_met {
+            let batch = self.pending_batch.drain(..).collect::<Vec<_>>();
+            self.last_batch_time = Some(now);
+            Some(
+                batch
+                    .into_iter()
+                    .map(|cp| BatchAnchorRequest {
+                        ledger_sequence: cp.ledger_sequence,
+                        mmr_root: hex::encode(self.mmr.root()),
+                        batch_header_hash: String::new(),
+                        blob_index: cp.leaf_index,
+                        timestamp: now,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Add a confirmed checkpoint to the pending batch for threshold-signed anchoring.
+    pub fn queue_for_batch_anchor(&mut self, checkpoint: Checkpoint) {
+        self.pending_batch.push(checkpoint);
+    }
+
+    /// Mark a batch anchor signature as confirmed and stored on-chain.
+    pub fn confirm_batch_anchor(
+        &mut self,
+        leaf_indices: &[u64],
+        batch_header_hash: &str,
+        blob_index: u64,
+    ) -> Vec<DaAnchor> {
+        leaf_indices
+            .iter()
+            .map(|&idx| {
+                let anchor = da_anchor(self.mmr.root(), batch_header_hash, blob_index);
+                self.da_anchors.insert(idx, anchor.clone());
+                anchor
+            })
+            .collect()
     }
 
     pub fn latest(&self) -> Option<&Checkpoint> {
