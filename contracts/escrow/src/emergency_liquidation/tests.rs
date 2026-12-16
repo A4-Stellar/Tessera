@@ -434,3 +434,22 @@ fn deployment_requires_asset_admin_signature() {
         ),
     );
 }
+
+#[test]
+fn absorbs_milestone_escrow_breach_once() {
+    let f = Fixture::new(false, 100, 1000);
+    let escrow_addr = Address::generate(&f.env);
+    f.vault
+        .absorb_escrow_breach(&escrow_addr, &7, &f.stable.address, &64_000);
+    let rec = f.vault.absorbed_escrow_breach(&7).unwrap();
+    assert_eq!(rec.escrow_contract, escrow_addr);
+    assert_eq!(rec.milestone_escrow_id, 7);
+    assert_eq!(rec.token, f.stable.address);
+    assert_eq!(rec.amount, 64_000);
+
+    // Duplicate breach absorption for the same milestone escrow id is rejected.
+    assert!(f
+        .vault
+        .try_absorb_escrow_breach(&escrow_addr, &7, &f.stable.address, &64_000)
+        .is_err());
+}

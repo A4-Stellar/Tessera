@@ -59,6 +59,20 @@ enum VaultKey {
     BackstopOperator,
     /// Record of an absorbed single-vault liquidation (issue #360).
     AbsorbedVault(u64),
+    /// Record of an absorbed construction milestone escrow breach (issue #546).
+    AbsorbedEscrowBreach(u32),
+}
+
+/// Book-keeping for a milestone construction escrow whose deadline breached
+/// and routed its remaining unspent funds + retainage to this vault (issue #546).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowBreachRecord {
+    pub escrow_contract: Address,
+    pub milestone_escrow_id: u32,
+    pub token: Address,
+    pub amount: i128,
+    pub absorbed_ledger: u32,
 }
 
 /// Book-keeping for a vault that an auction could not sell and that the
@@ -285,6 +299,44 @@ impl EmergencyLiquidationVault {
         env.storage()
             .persistent()
             .get(&VaultKey::AbsorbedVault(vault_id))
+    }
+
+    /// Record funds routed into this emergency liquidation vault from a
+    /// breached construction `MilestoneEscrow` (issue #546).
+    pub fn absorb_escrow_breach(
+        env: Env,
+        escrow_contract: Address,
+        milestone_escrow_id: u32,
+        token: Address,
+        amount: i128,
+    ) {
+        escrow_contract.require_auth();
+        if amount <= 0 {
+            panic_with_error!(env, LiquidationError::InvalidAmount);
+        }
+        let key = VaultKey::AbsorbedEscrowBreach(milestone_escrow_id);
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(env, LiquidationError::AlreadyActive);
+        }
+        let record = EscrowBreachRecord {
+            escrow_contract: escrow_contract.clone(),
+            milestone_escrow_id,
+            token,
+            amount,
+            absorbed_ledger: env.ledger().sequence(),
+        };
+        env.storage().persistent().set(&key, &record);
+        env.events().publish(
+            (symbol_short!("escbreach"), escrow_contract),
+            (milestone_escrow_id, amount),
+        );
+    }
+
+    /// Query a recorded milestone escrow breach absorption.
+    pub fn absorbed_escrow_breach(env: Env, milestone_escrow_id: u32) -> Option<EscrowBreachRecord> {
+        env.storage()
+            .persistent()
+            .get(&VaultKey::AbsorbedEscrowBreach(milestone_escrow_id))
     }
 }
 
