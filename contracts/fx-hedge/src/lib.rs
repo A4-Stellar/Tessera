@@ -9,7 +9,7 @@
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
-    symbol_short, Address, Env, IntoVal, Symbol,
+    symbol_short, Address, Env, IntoVal, Symbol, Vec,
 };
 
 #[contracterror]
@@ -43,6 +43,9 @@ pub enum Error {
     VaultCallFailed = 16,
     /// Fixed-point arithmetic overflowed its i128 accumulator.
     MathOverflow = 17,
+    InvalidForwardCurve = 18,
+    MarginHealthy = 19,
+    InsuranceCallFailed = 20,
 }
 
 // ── V2 FX hedge position engine ────────────────────────────────────────────
@@ -64,6 +67,29 @@ pub trait Vaults {
     fn lock_collateral(env: &Env, owner: Address, position_id: u64, amount: i128);
     fn release_collateral(env: &Env, position_id: u64, amount: i128);
     fn settle_pnl(env: &Env, position_id: u64, pnl: i128);
+}
+
+#[contractclient(name = "InsuranceClient")]
+pub trait Insurance {
+    fn cover_shortfall(env: &Env, position_id: u64, amount: i128);
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForwardTenor {
+    pub days: u32,
+    pub sovereign_spread_bps: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarginCallResult {
+    pub position_id: u64,
+    pub mark_to_market: i128,
+    pub required_margin: i128,
+    pub shortfall: i128,
+    pub vault_absorbed: i128,
+    pub insurance_absorbed: i128,
 }
 
 /// A delta-hedged FX forward position (V2).
@@ -258,6 +284,9 @@ enum DataKey {
     NextPositionId,
     /// V2 engine: persistent per-position state.
     Position(u64),
+    Insurance,
+    ForwardCurve(Symbol),
+    MaintenanceMarginBps,
 }
 
 #[contract]
@@ -476,12 +505,168 @@ impl FxHedgePool {
         env.storage().instance().set(&DataKey::Oracle, &oracle);
         env.storage().instance().set(&DataKey::Vaults, &vaults);
         env.storage().instance().set(&DataKey::KeeperFeeBps, &keeper_fee_bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaintenanceMarginBps, &750i128);
 
         #[allow(deprecated)]
         env.events().publish(
             (Symbol::new(&env, "init_v2"), admin),
             (oracle, vaults, keeper_fee_bps),
         );
+    }
+
+    pub fn set_insurance(env: Env, admin: Address, insurance: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Insurance, &insurance);
+    }
+
+    /// Publish the canonical 30d/90d/180d/365d sovereign-spread curve.
+    pub fn publish_forward_curve(
+        env: Env,
+        oracle: Address,
+        currency_pair: Symbol,
+        tenors: Vec<ForwardTenor>,
+    ) {
+        oracle.require_auth();
+        if oracle != Self::oracle_address(&env) || tenors.len() != 4 {
+            panic_with_error!(env, Error::InvalidForwardCurve);
+        }
+        let expected = [30u32, 90, 180, 365];
+        for (index, tenor) in tenors.iter().enumerate() {
+            if tenor.days != expected[index] {
+                panic_with_error!(env, Error::InvalidForwardCurve);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ForwardCurve(currency_pair), &tenors);
+    }
+
+    /// Piecewise-linear interpolation of sovereign rate spreads, converted to
+    /// a forward price from the supplied spot using simple annualized carry.
+    pub fn interpolate_forward_rate(
+        env: Env,
+        currency_pair: Symbol,
+        spot: i128,
+        tenor_days: u32,
+    ) -> i128 {
+        if spot <= 0 || tenor_days == 0 {
+            panic_with_error!(env, Error::InvalidRate);
+        }
+        let curve: Vec<ForwardTenor> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ForwardCurve(currency_pair))
+            .unwrap_or_else(|| panic_with_error!(env, Error::InvalidForwardCurve));
+        let mut left = curve.get(0).unwrap();
+        let mut right = curve.get(curve.len() - 1).unwrap();
+        if tenor_days <= left.days {
+            right = left.clone();
+        } else if tenor_days >= right.days {
+            left = right.clone();
+        } else {
+            for index in 1..curve.len() {
+                let candidate = curve.get(index).unwrap();
+                if tenor_days <= candidate.days {
+                    right = candidate;
+                    left = curve.get(index - 1).unwrap();
+                    break;
+                }
+            }
+        }
+        let spread = if left.days == right.days {
+            left.sovereign_spread_bps
+        } else {
+            let width = i128::from(right.days - left.days);
+            let offset = i128::from(tenor_days - left.days);
+            left.sovereign_spread_bps
+                + (right.sovereign_spread_bps - left.sovereign_spread_bps) * offset / width
+        };
+        spot + spot * spread * i128::from(tenor_days) / (10_000 * 365)
+    }
+
+    pub fn top_up_margin(env: Env, owner: Address, position_id: u64, amount: i128) {
+        owner.require_auth();
+        if amount <= 0 {
+            panic_with_error!(env, Error::InvalidNotional);
+        }
+        let mut position = Self::load_position(&env, position_id);
+        if position.owner != owner || position.closed {
+            panic_with_error!(env, Error::Unauthorized);
+        }
+        let vaults = Self::vaults_address(&env);
+        if VaultsClient::new(&env, &vaults)
+            .try_lock_collateral(&owner, &position_id, &amount)
+            .is_err()
+        {
+            panic_with_error!(env, Error::VaultCallFailed);
+        }
+        position.collateral += amount;
+        Self::store_position(&env, &position);
+    }
+
+    /// Evaluate variation margin and execute the vault-first, insurance-second
+    /// shortfall waterfall once maintenance margin is breached.
+    pub fn execute_margin_call(
+        env: Env,
+        position_id: u64,
+        currency_pair: Symbol,
+        current_spot: i128,
+    ) -> MarginCallResult {
+        let mut position = Self::load_position(&env, position_id);
+        if position.closed {
+            panic_with_error!(env, Error::HedgeClosed);
+        }
+        let elapsed = env.ledger().sequence().saturating_sub(position.entry_ledger);
+        let remaining_ledgers = position.duration_ledgers.saturating_sub(elapsed);
+        let tenor_days = core::cmp::max(1, remaining_ledgers / 17_280);
+        let forward = Self::interpolate_forward_rate(env.clone(), currency_pair, current_spot, tenor_days);
+        let mark_to_market = (forward - position.strike) * position.notional / position.strike;
+        let margin_bps: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaintenanceMarginBps)
+            .unwrap_or(750);
+        let required_margin = position.notional * margin_bps / 10_000;
+        let available = position.collateral + mark_to_market;
+        if available >= required_margin {
+            panic_with_error!(env, Error::MarginHealthy);
+        }
+        let shortfall = required_margin - available;
+        let vault_absorbed = core::cmp::min(shortfall, position.collateral);
+        let insurance_absorbed = shortfall - vault_absorbed;
+        let vaults = Self::vaults_address(&env);
+        if vault_absorbed > 0
+            && VaultsClient::new(&env, &vaults)
+                .try_settle_pnl(&position_id, &-vault_absorbed)
+                .is_err()
+        {
+            panic_with_error!(env, Error::VaultCallFailed);
+        }
+        if insurance_absorbed > 0 {
+            let insurance: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::Insurance)
+                .unwrap_or_else(|| panic_with_error!(env, Error::InsuranceCallFailed));
+            if InsuranceClient::new(&env, &insurance)
+                .try_cover_shortfall(&position_id, &insurance_absorbed)
+                .is_err()
+            {
+                panic_with_error!(env, Error::InsuranceCallFailed);
+            }
+        }
+        position.collateral = position.collateral.saturating_sub(vault_absorbed);
+        Self::store_position(&env, &position);
+        MarginCallResult {
+            position_id,
+            mark_to_market,
+            required_margin,
+            shortfall,
+            vault_absorbed,
+            insurance_absorbed,
+        }
     }
 
     /// Open a delta-hedged FX forward position.
@@ -827,6 +1012,18 @@ impl FxHedgePool {
             .instance()
             .get(&DataKey::Vaults)
             .unwrap_or_else(|| panic_with_error!(env, Error::VaultCallFailed))
+    }
+
+    fn require_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(env, Error::NotInitialized));
+        if &stored != admin {
+            panic_with_error!(env, Error::Unauthorized);
+        }
     }
 
     fn load_position(env: &Env, id: u64) -> HedgePositionV2 {
