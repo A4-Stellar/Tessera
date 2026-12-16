@@ -178,6 +178,19 @@ async fn main() {
         shutdown_rx.clone(),
     );
 
+    // Issue #584: optional NATS JetStream regional edge replication mirror.
+    if let Some(js_cfg) = cluster::jetstream_replication::JetStreamReplicationConfig::from_env() {
+        tracing::info!(
+            stream = %js_cfg.stream_name,
+            "starting NATS JetStream regional edge replication mirror"
+        );
+        let _edge_snapshot = cluster::jetstream_replication::spawn_edge_mirror(
+            js_cfg,
+            None,
+            shutdown_rx.clone(),
+        );
+    }
+
     // Issue #95: probe read replicas for availability and replication lag.
     match db::DbRouter::from_env() {
         Ok(Some(router)) => {
