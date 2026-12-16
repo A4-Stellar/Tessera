@@ -10,6 +10,7 @@
 #![no_std]
 
 pub mod buyback;
+pub mod clawback;
 pub mod emergency;
 pub mod multi_class;
 pub mod permit;
@@ -24,6 +25,7 @@ use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
     xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
 };
+pub use clawback::{ClawbackConfig, ClawbackProposal, ClawbackStatus, PartialFreezeRecord};
 use tessera_common::post_quantum::{
     self, HybridPqProof, MlDsaError, SecurityLevel, SplitSignatureMeta, VerificationMode,
 };
@@ -89,6 +91,15 @@ pub enum Error {
     PqAttestationExpired = 55,
     PqReplayDetected = 56,
     PqNativeVerifyUnavailable = 57,
+    /// Issue #542: court-order partial freeze & dual-control forced clawback.
+    BalanceFrozen = 58,
+    InvalidCaseId = 59,
+    ClawbackNotConfigured = 60,
+    ClawbackNotFound = 61,
+    InvalidClawbackState = 62,
+    ClawbackNotApproved = 63,
+    ClawbackTimelockActive = 64,
+    InvalidTimelockDelay = 65,
 }
 
 #[contracttype]
@@ -135,6 +146,11 @@ enum DataKey {
     HolderIndexed(Address),
     PermitNonceV1(Address, Address),
     PermitAllowanceV1(Address, Address),
+    /// Issue #542: partial balance freeze & dual-control clawback state.
+    PartialFreeze(Address),
+    ClawbackConfig,
+    NextClawbackId,
+    ClawbackProposal(u64),
 }
 
 #[contract]
@@ -408,6 +424,9 @@ impl AssetTokenContract {
         if from_balance < amount {
             panic_with_error!(env, Error::InsufficientBalance);
         }
+        if clawback::available_balance(&env, &from, from_balance) < amount {
+            panic_with_error!(env, Error::BalanceFrozen);
+        }
         stock_split::set_balance(&env, &from.clone(), from_balance - amount);
 
         let total_supply: i128 = env
@@ -431,6 +450,106 @@ impl AssetTokenContract {
     pub fn balance(env: Env, id: Address) -> i128 {
         stock_split::effective_balance(&env, &id)
     }
+
+    // ---- Issue #542: Partial Court-Order Freeze & Dual-Control Clawback ----
+
+    /// Freeze (or update) `frozen_amount` of `account`'s balance under a court
+    /// order (`case_id_hash`). Only `balance - frozen_amount` remains
+    /// transferable, while `balance(account)` is unchanged so dividend
+    /// eligibility on frozen shares is preserved.
+    pub fn freeze_partial(
+        env: Env,
+        admin: Address,
+        account: Address,
+        frozen_amount: i128,
+        case_id_hash: BytesN<32>,
+    ) {
+        multi_class::require_single_class(&env);
+        Self::require_admin(&env, &admin);
+        let bal = Self::balance(env.clone(), account.clone());
+        clawback::freeze_partial(&env, &account, frozen_amount, case_id_hash, bal);
+    }
+
+    pub fn frozen_balance(env: Env, account: Address) -> i128 {
+        clawback::frozen_balance(&env, &account)
+    }
+
+    pub fn available_balance(env: Env, account: Address) -> i128 {
+        let bal = Self::balance(env.clone(), account.clone());
+        clawback::available_balance(&env, &account, bal)
+    }
+
+    pub fn get_freeze_record(env: Env, account: Address) -> Option<PartialFreezeRecord> {
+        clawback::get_freeze_record(&env, &account)
+    }
+
+    /// Configure the governance guardian and mandatory dispute timelock window
+    /// for forced regulatory clawbacks.
+    pub fn configure_clawback(
+        env: Env,
+        admin: Address,
+        governance_guardian: Address,
+        dispute_timelock_ledgers: u32,
+    ) {
+        Self::require_admin(&env, &admin);
+        clawback::configure_clawback(&env, governance_guardian, dispute_timelock_ledgers);
+    }
+
+    pub fn get_clawback_config(env: Env) -> Option<ClawbackConfig> {
+        clawback::get_config(&env)
+    }
+
+    /// Step 1 of dual-control clawback: issuer admin proposes a forced transfer
+    /// tied to an off-chain `legal_order_cid`.
+    pub fn propose_clawback(
+        env: Env,
+        admin: Address,
+        from: Address,
+        to: Address,
+        amount: i128,
+        legal_order_cid: String,
+    ) -> u64 {
+        multi_class::require_single_class(&env);
+        Self::require_admin(&env, &admin);
+        Self::require_active(&env);
+        let from_bal = Self::balance(env.clone(), from.clone());
+        clawback::propose_clawback(&env, &admin, from, to, amount, legal_order_cid, from_bal)
+    }
+
+    /// Step 2 of dual-control clawback: governance guardian approves the
+    /// proposal, starting the mandatory dispute timelock window.
+    pub fn approve_clawback(env: Env, guardian: Address, proposal_id: u64) {
+        Self::require_active(&env);
+        clawback::approve_clawback(&env, &guardian, proposal_id);
+    }
+
+    /// Cancel a pending or approved clawback during the dispute window.
+    pub fn cancel_clawback(env: Env, caller: Address, proposal_id: u64) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(env, Error::Unauthorized));
+        clawback::cancel_clawback(&env, &caller, &admin, proposal_id);
+    }
+
+    /// Step 3 of dual-control clawback: execute the forced transfer once
+    /// guardian-approved and the dispute timelock window has elapsed.
+    pub fn execute_clawback(env: Env, caller: Address, proposal_id: u64) {
+        multi_class::require_single_class(&env);
+        Self::require_active(&env);
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(env, Error::Unauthorized));
+        clawback::execute_clawback(&env, &caller, &admin, proposal_id);
+    }
+
+    pub fn get_clawback_proposal(env: Env, proposal_id: u64) -> Option<ClawbackProposal> {
+        clawback::get_proposal(&env, proposal_id)
+    }
+
 
     /// Issue #90 - execute a forward (`num > den`) or reverse (`num < den`)
     /// split. Balances settle lazily; supply is the sum of individually
@@ -745,6 +864,9 @@ impl AssetTokenContract {
         let from_balance = Self::balance(env.clone(), from.clone());
         if from_balance < amount {
             panic_with_error!(env, Error::InsufficientBalance);
+        }
+        if clawback::available_balance(env, from, from_balance) < amount {
+            panic_with_error!(env, Error::BalanceFrozen);
         }
         if from == to {
             env.events().publish(
