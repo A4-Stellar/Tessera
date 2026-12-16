@@ -82,6 +82,12 @@ pub enum ObservationKind {
     Transfer { amount: f64 },
     /// An allowlist / compliance status change for the account.
     AllowlistChange,
+    /// An on-chain `SuspiciousFlowDetected` wash-trade / circular self-transfer event (issue #537).
+    SuspiciousFlow {
+        hop_count: u32,
+        amount: f64,
+        blocked: bool,
+    },
 }
 
 /// One unit of account activity at a unix timestamp (seconds).
@@ -99,6 +105,7 @@ pub enum Metric {
     Volume,
     Velocity,
     AllowlistChanges,
+    WashTrade,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -194,6 +201,65 @@ impl AnomalyDetector {
     /// Record an observation and return any alerts it triggered.
     pub fn observe(&self, obs: &Observation) -> Vec<AnomalyAlert> {
         let cfg = &self.cfg;
+        if let ObservationKind::SuspiciousFlow {
+            hop_count,
+            amount,
+            blocked,
+        } = obs.kind
+        {
+            // Explicit on-chain circular-transfer detection raises a deterministic
+            // WashTrade alert immediately without requiring a multi-bucket baseline.
+            let z_score = cfg.z_threshold + (hop_count as f64).max(1.0) * 2.0;
+            let alert = AnomalyAlert {
+                account: obs.account.clone(),
+                metric: Metric::WashTrade,
+                z_score,
+                observed: amount.abs().max(hop_count as f64),
+                baseline_mean: 0.0,
+                baseline_std: 1.0,
+                timestamp: obs.timestamp,
+            };
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let flag = inner
+                    .flags
+                    .entry((alert.account.clone(), alert.metric))
+                    .and_modify(|f| {
+                        if obs.timestamp.saturating_sub(f.last_seen) > cfg.flag_ttl_secs {
+                            f.first_seen = obs.timestamp;
+                            f.peak_z_score = alert.z_score;
+                            f.trigger_count = 0;
+                        }
+                    })
+                    .or_insert_with(|| RiskFlag {
+                        account: alert.account.clone(),
+                        metric: alert.metric,
+                        peak_z_score: alert.z_score,
+                        latest_z_score: alert.z_score,
+                        observed: alert.observed,
+                        baseline_mean: alert.baseline_mean,
+                        baseline_std: alert.baseline_std,
+                        first_seen: obs.timestamp,
+                        last_seen: obs.timestamp,
+                        trigger_count: 0,
+                    });
+                flag.peak_z_score = flag.peak_z_score.max(alert.z_score);
+                flag.latest_z_score = alert.z_score;
+                flag.observed = alert.observed;
+                flag.last_seen = obs.timestamp;
+                flag.trigger_count += 1;
+            }
+            tracing::warn!(
+                account = %alert.account,
+                hop_count = hop_count,
+                blocked = blocked,
+                amount = amount,
+                "suspicious circular flow / wash trade detected on-chain"
+            );
+            metrics::counter!("rwa_anomaly_alerts_total", "metric" => "WashTrade").increment(1);
+            let _ = self.tx.send(alert.clone());
+            return vec![alert];
+        }
         let window = cfg.window_buckets.max(2) as u64;
         let bucket_idx = obs.timestamp / cfg.bucket_secs.max(1);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,6 +310,7 @@ impl AnomalyDetector {
                     b.transfers += 1.0;
                 }
                 ObservationKind::AllowlistChange => b.allowlist += 1.0,
+                ObservationKind::SuspiciousFlow { .. } => {}
             }
         }
 
@@ -408,6 +475,31 @@ pub fn observation_from_event(e: &Event) -> Option<Observation> {
         ObservationKind::Transfer { amount }
     } else if ty.contains("allowlist") || ty.contains("whitelist") {
         ObservationKind::AllowlistChange
+    } else if ty == "suspiciousflowdetected" || ty == "suspicious_flow_detected" {
+        let hop_count = e
+            .data
+            .get("hop_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2) as u32;
+        let amount = e
+            .data
+            .get("amount")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            })
+            .unwrap_or(0.0);
+        let blocked = e
+            .data
+            .get("blocked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        ObservationKind::SuspiciousFlow {
+            hop_count,
+            amount,
+            blocked,
+        }
     } else {
         return None;
     };
@@ -557,5 +649,34 @@ mod tests {
             ..e
         };
         assert!(observation_from_event(&other).is_none());
+    }
+
+    #[tokio::test]
+    async fn consumes_suspicious_flow_detected_events_immediately() {
+        let d = AnomalyDetector::default();
+        let mut rx = d.subscribe();
+        let ev = Event {
+            id: 42,
+            contract: "CCOMPLIANCE".into(),
+            event_type: "SuspiciousFlowDetected".into(),
+            ledger: 200,
+            timestamp: None,
+            data: serde_json::json!({
+                "from": "GCAROL",
+                "to": "GALICE",
+                "amount": "750",
+                "hop_count": 3,
+                "blocked": true
+            }),
+        };
+        assert_eq!(d.observe_events(&[ev]), 1);
+        let alert = rx.try_recv().expect("wash trade alert broadcast");
+        assert_eq!(alert.account, "GCAROL");
+        assert_eq!(alert.metric, Metric::WashTrade);
+        assert!(alert.z_score > Z_THRESHOLD);
+        let flags = d.active_flags(1_000);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].metric, Metric::WashTrade);
+        assert_eq!(flags[0].account, "GCAROL");
     }
 }

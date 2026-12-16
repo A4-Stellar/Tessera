@@ -17,6 +17,7 @@ pub mod concentration;
 pub mod multisig_transfer;
 mod oracle_verifier;
 pub mod velocity;
+pub mod wash_trade;
 mod verifiable_credentials;
 pub mod zk_aggregator;
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub use oracle_verifier::{
     OracleAttestation, OracleConfig, OracleSignature, PriceData, Sep40Asset,
 };
 pub use verifiable_credentials::VerifiableCredential;
+pub use wash_trade::{ExemptContractKind, SuspiciousFlowDetected, TransferHop, WashTradeConfig};
 pub use zk_aggregator::{AggregatedProof, AggregationVerifyingKey, ZkAccreditation};
 use soroban_sdk::contractclient;
 
@@ -121,6 +123,8 @@ pub enum Error {
     ConcentrationGroupLimitReached = 38,
     LinkedAccountLimitReached = 39,
     InvalidIdentityCredential = 40,
+    /// Issue #537 (wash-trade and circular self-transfer detection), appended after 40.
+    WashTradeConfigInvalid = 41,
 }
 
 #[derive(Clone)]
@@ -891,6 +895,63 @@ impl ComplianceContract {
         multisig_transfer::pending(&env, transfer_id)
     }
 
+
+    // ---- issue #537: wash-trade and circular self-transfer detection ----
+
+    /// Configure the wash-trade ring-buffer and cooldown window. Admin-authenticated.
+    pub fn set_wash_trade_config(env: Env, admin: Address, config: WashTradeConfig) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::set_config(&env, config);
+    }
+
+    pub fn get_wash_trade_config(env: Env) -> WashTradeConfig {
+        wash_trade::get_config(&env)
+    }
+
+    /// Whitelist an AMM, orderbook, or settlement contract so legitimate
+    /// liquidity routing is exempt from circular transfer detection.
+    pub fn set_exempt_contract(
+        env: Env,
+        admin: Address,
+        contract: Address,
+        kind: ExemptContractKind,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::set_exempt(&env, &contract, kind);
+    }
+
+    /// Remove a previously whitelisted contract from wash-trade exemptions.
+    pub fn remove_exempt_contract(env: Env, admin: Address, contract: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::remove_exempt(&env, &contract);
+    }
+
+    pub fn get_exempt_contract_kind(env: Env, contract: Address) -> Option<ExemptContractKind> {
+        wash_trade::get_exempt_kind(&env, &contract)
+    }
+
+    /// Transfer-gate check for circular self-transfers and 2-hop / 3-hop wash
+    /// trades within the configured cooldown window. Records the hop in
+    /// `TemporaryStorage` when allowed and emits `SuspiciousFlowDetected` on
+    /// detection.
+    pub fn check_and_record_transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> bool {
+        Self::require_not_paused(&env);
+        wash_trade::check_and_record(&env, &from, &to, amount)
+    }
+
+    /// Inspect an account's bounded outbound transfer ring-buffer.
+    pub fn get_transfer_ring(env: Env, account: Address) -> Vec<TransferHop> {
+        wash_trade::get_ring_entries(&env, &account)
+    }
+
     pub fn version(_env: Env) -> u64 {
         1
     }
@@ -1030,5 +1091,7 @@ pub mod zk_verifier;
 mod concentration_test;
 #[cfg(test)]
 mod multisig_transfer_test;
+#[cfg(test)]
+mod wash_trade_test;
 #[cfg(test)]
 mod mutation_test;
