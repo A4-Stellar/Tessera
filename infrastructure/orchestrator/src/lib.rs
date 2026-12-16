@@ -16,6 +16,7 @@ pub mod failover;
 pub mod postgres;
 pub mod schema_registry;
 pub mod types;
+pub mod lifecycle;
 
 pub use failover::{
     DnsUpdater, FailoverController, FailoverError, FailoverPolicy, FailoverReport, HealthProbe,
