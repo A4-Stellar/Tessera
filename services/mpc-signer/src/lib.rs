@@ -5,6 +5,8 @@ pub mod crypto;
 pub mod network;
 pub mod node;
 pub mod types;
+pub mod security;
+pub mod resharing;
 
 pub use coordinator::MpcCoordinator;
 pub use crypto::dkg::DistributedKeyGenerator;
