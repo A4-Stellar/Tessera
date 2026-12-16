@@ -37,3 +37,32 @@ pub(crate) fn verify(env: &Env, credential: &VerifiableCredential) -> bool {
     env.crypto().ed25519_verify(&key, &Bytes::from(digest), &credential.proof_signature);
     true
 }
+
+/// Derive a deterministic, privacy-preserving linked-identity group ID from an
+/// issuer address and a credential-derived identity salt (e.g., hash of the
+/// off-chain KYC entity identifier). Multiple wallets belonging to the same
+/// legal person share the same group ID so cross-asset concentration limits
+/// cannot be bypassed by splitting balances across accounts.
+pub(crate) fn derive_identity_group_id(
+    env: &Env,
+    issuer: &Address,
+    identity_salt: &BytesN<32>,
+) -> BytesN<32> {
+    let mut preimage = Bytes::from_slice(env, b"TESSERA_IDENTITY_GROUP_V1");
+    preimage.append(&issuer.clone().to_xdr(env));
+    preimage.append(&Bytes::from_array(env, &identity_salt.to_array()));
+    env.crypto().sha256(&preimage).into()
+}
+
+/// Verify a W3C Verifiable Credential and derive the subject's linked-identity
+/// group ID if valid.
+pub(crate) fn verify_and_derive_group(
+    env: &Env,
+    credential: &VerifiableCredential,
+    identity_salt: &BytesN<32>,
+) -> Option<BytesN<32>> {
+    if !verify(env, credential) {
+        return None;
+    }
+    Some(derive_identity_group_id(env, &credential.issuer, identity_salt))
+}

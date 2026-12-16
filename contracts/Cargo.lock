@@ -2016,6 +2016,7 @@ dependencies = [
  "soroban-sdk",
  "tessera-asset-token",
  "tessera-common",
+ "tessera-registry",
 ]
 
 [[package]]

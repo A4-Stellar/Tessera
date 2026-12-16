@@ -21,3 +21,5 @@ hex = "0.4"
 serde_json = "1"
 # Issue #478 tests settle board-approved transfers on the real asset token.
 tessera-asset-token = { path = "../asset-token" }
+# Issue #536 tests query real registry metadata alongside asset-token balances.
+tessera-registry = { path = "../registry" }
