@@ -18,6 +18,7 @@
 //!    or timestamp inconsistency.
 
 pub mod chain_verifier;
+pub mod erasure;
 pub mod mmr;
 
 use std::sync::{
