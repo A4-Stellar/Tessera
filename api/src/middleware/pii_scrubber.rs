@@ -152,6 +152,80 @@ pub fn scrub(input: &str) -> Cow<'_, str> {
     out
 }
 
+/// Scrub one complete byte frame while preserving already-valid text.
+pub fn scrub_bytes(input: &[u8]) -> Cow<'_, [u8]> {
+    match std::str::from_utf8(input) {
+        Ok(text) => match scrub(text) {
+            Cow::Borrowed(_) => Cow::Borrowed(input),
+            Cow::Owned(clean) => Cow::Owned(clean.into_bytes()),
+        },
+        Err(_) => {
+            let text = String::from_utf8_lossy(input);
+            Cow::Owned(scrub(&text).as_bytes().to_vec())
+        }
+    }
+}
+
+/// Stateful byte filter for split SSE frames and WebSocket text messages.
+/// Invalid UTF-8 is never echoed: each chunk is escaped lossily before
+/// pattern matching, so malformed input fails closed rather than leaking data.
+#[derive(Debug, Default)]
+pub struct StreamingScrubber {
+    tail: Vec<u8>,
+}
+
+impl StreamingScrubber {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, input: &[u8]) -> Cow<'_, [u8]> {
+        if input.is_empty() {
+            return Cow::Borrowed(input);
+        }
+        self.tail.extend_from_slice(input);
+        let complete = match std::str::from_utf8(&self.tail) {
+            Ok(_) => self.tail.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        if complete == 0 {
+            return Cow::Borrowed(&[]);
+        }
+        let text = match std::str::from_utf8(&self.tail[..complete]) {
+            Ok(text) => text,
+            Err(_) => return Cow::Borrowed(&[]),
+        };
+        let scrubbed = scrub(text);
+        let bytes = scrubbed.as_bytes();
+        let mut owned = Vec::with_capacity(bytes.len());
+        owned.extend_from_slice(bytes);
+        self.tail.drain(..complete);
+        Cow::Owned(owned)
+    }
+
+    pub fn push_sse(&mut self, input: &[u8]) -> Cow<'_, [u8]> {
+        self.tail.extend_from_slice(input);
+        let Some(newline) = self.tail.iter().position(|byte| *byte == b'\n') else {
+            return Cow::Borrowed(&[]);
+        };
+        let complete = newline + 1;
+        let text = String::from_utf8_lossy(&self.tail[..complete]);
+        let clean = scrub(&text);
+        let mut owned = Vec::with_capacity(clean.len());
+        owned.extend_from_slice(clean.as_bytes());
+        self.tail.drain(..complete);
+        Cow::Owned(owned)
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let text = String::from_utf8_lossy(&self.tail);
+        let clean = scrub(&text);
+        let result = clean.as_bytes().to_vec();
+        self.tail.clear();
+        result
+    }
+}
+
 fn replace<'a>(
     text: Cow<'a, str>,
     re: &Regex,
@@ -416,6 +490,19 @@ mod tests {
             }
             assert!(!out.contains(SECRET_SEED), "seed survived in {out}");
         }
+    }
+
+    #[test]
+    fn streaming_scrubber_handles_split_sse_and_malformed_utf8() {
+        let mut scrubber = StreamingScrubber::new();
+        let first = scrubber.push_sse(b"data: alice@");
+        assert!(first.is_empty());
+        let second = scrubber.push_sse(b"example.com\n");
+        let text = std::str::from_utf8(second.as_ref()).unwrap();
+        assert!(!text.contains("alice@"));
+
+        let malformed = scrub_bytes(&[0xff, 0xfe, b'x']);
+        assert!(std::str::from_utf8(malformed.as_ref()).is_ok());
     }
 
     #[test]

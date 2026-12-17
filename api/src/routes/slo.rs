@@ -11,6 +11,8 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::dlq::token_matches;
 use super::ApiError;
@@ -55,6 +57,9 @@ pub struct BurnRates {
     pub burn_rate_1d: f64,
     /// 3-day burn rate multiplier.
     pub burn_rate_3d: f64,
+    /// 30-day burn rate multiplier.
+    #[serde(default)]
+    pub burn_rate_30d: f64,
 }
 
 /// Metrics and budget calculation for a specific SLO.
@@ -111,6 +116,9 @@ pub struct SloReportResponse {
     pub latency: SloMetrics,
     pub trend_30d: TrendSummary,
     pub alerts: Vec<AlertRunbook>,
+    /// Origin of the live burn-rate data: "prometheus", "thanos", or "local".
+    #[serde(default)]
+    pub degraded_source: String,
 }
 
 /// Generate and return the current SLO and error budget report.
@@ -137,8 +145,135 @@ pub async fn slo_report(
         SloReportRequest::default()
     };
 
-    let report = compute_slo_report(&state, &req);
+    let report = live_slo_report(&state, &req).await;
     Ok(Json(report))
+}
+
+#[derive(Clone)]
+struct CachedReport {
+    expires_at: Instant,
+    report: SloReportResponse,
+}
+
+fn report_cache() -> &'static Mutex<Option<CachedReport>> {
+    static CACHE: OnceLock<Mutex<Option<CachedReport>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+async fn live_slo_report(
+    state: &AppState,
+    req: &SloReportRequest,
+) -> SloReportResponse {
+    if let Ok(cache) = report_cache().lock() {
+        if let Some(cached) = cache.as_ref() {
+            if cached.expires_at > Instant::now() {
+                return cached.report.clone();
+            }
+        }
+    }
+
+    let mut report = compute_slo_report(state, req);
+    if let Some(base) = std::env::var("RWA_PROMETHEUS_URL")
+        .ok()
+        .map(|value| value.trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let source = if base.contains("thanos") { "thanos" } else { "prometheus" };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut burn = report.availability.burn_rates.clone();
+        let mut success = false;
+        for (window, field) in [
+            ("5m", "burn_rate_5m"),
+            ("30m", "burn_rate_30m"),
+            ("1h", "burn_rate_1h"),
+            ("6h", "burn_rate_6h"),
+            ("30d", "burn_rate_30d"),
+        ] {
+            let query = format!(
+                "(sum(rate(rwa_http_requests_total{{status=~\"5..\"}}[{window}])) / clamp_min(sum(rate(rwa_http_requests_total[{window}])), 1)) / {}",
+                1.0 - req.target_availability.unwrap_or(DEFAULT_AVAILABILITY_SLO)
+            );
+            if let Ok(value) = prometheus_query(&client, &base, &query).await {
+                success = true;
+                match field {
+                    "burn_rate_5m" => burn.burn_rate_5m = value,
+                    "burn_rate_30m" => burn.burn_rate_30m = value,
+                    "burn_rate_1h" => burn.burn_rate_1h = value,
+                    "burn_rate_6h" => burn.burn_rate_6h = value,
+                    "burn_rate_30d" => burn.burn_rate_30d = value,
+                    _ => {}
+                }
+            }
+        }
+        if success {
+            report.availability.burn_rates = burn.clone();
+            report.latency.burn_rates = burn;
+            report.degraded_source = source.to_string();
+        }
+    }
+
+    trigger_fast_burn_notification(&report).await;
+    if let Ok(mut cache) = report_cache().lock() {
+        *cache = Some(CachedReport {
+            expires_at: Instant::now() + Duration::from_secs(30),
+            report: report.clone(),
+        });
+    }
+    report
+}
+
+async fn prometheus_query(
+    client: &reqwest::Client,
+    base: &str,
+    query: &str,
+) -> Result<f64, String> {
+    let response = client
+        .get(format!("{base}/api/v1/query"))
+        .query(&[("query", query)])
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .error_for_status()
+        .map_err(|error| error.to_string())?;
+    let payload: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+    payload
+        .pointer("/data/result/0/value/1")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "Prometheus returned no scalar".to_string())
+}
+
+async fn trigger_fast_burn_notification(report: &SloReportResponse) {
+    if report.availability.burn_rates.burn_rate_5m < 14.4
+        && report.availability.burn_rates.burn_rate_1h < 14.4
+    {
+        return;
+    }
+    let Some(webhook) = std::env::var("RWA_PAGERDUTY_WEBHOOK")
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        tracing::error!("fast-burn threshold crossed but RWA_PAGERDUTY_WEBHOOK is not configured");
+        return;
+    };
+    let payload = serde_json::json!({
+        "routing_key": std::env::var("RWA_PAGERDUTY_ROUTING_KEY").unwrap_or_default(),
+        "event_action": "trigger",
+        "dedup_key": "tessera-api-fast-burn",
+        "payload": {
+            "summary": "Tessera API fast-burn threshold crossed",
+            "source": "tessera-api",
+            "severity": "critical",
+            "custom_details": {
+                "burn_rate_5m": report.availability.burn_rates.burn_rate_5m,
+                "burn_rate_1h": report.availability.burn_rates.burn_rate_1h
+            }
+        }
+    });
+    let _ = reqwest::Client::new().post(webhook).json(&payload).send().await;
 }
 
 /// Computes the complete SLO report from metrics and configuration.
@@ -210,6 +345,7 @@ pub fn compute_slo_report(state: &AppState, req: &SloReportRequest) -> SloReport
             burn_rate_6h: avail_burn_rate,
             burn_rate_1d: avail_burn_rate,
             burn_rate_3d: avail_burn_rate,
+            burn_rate_30d: avail_burn_rate,
         },
         status: avail_status,
     };
@@ -231,6 +367,7 @@ pub fn compute_slo_report(state: &AppState, req: &SloReportRequest) -> SloReport
             burn_rate_6h: latency_burn_rate,
             burn_rate_1d: latency_burn_rate,
             burn_rate_3d: latency_burn_rate,
+            burn_rate_30d: latency_burn_rate,
         },
         status: latency_status,
     };
@@ -244,6 +381,7 @@ pub fn compute_slo_report(state: &AppState, req: &SloReportRequest) -> SloReport
         latency: latency_slo,
         trend_30d,
         alerts,
+        degraded_source: "local".to_string(),
     }
 }
 

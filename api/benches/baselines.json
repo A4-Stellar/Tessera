@@ -1,0 +1,4 @@
+{
+  "api_pipeline_p50_p99_slo_100ms": 100000000,
+  "rocksdb_history/prefix_scan/ledger_500": 100000000
+}

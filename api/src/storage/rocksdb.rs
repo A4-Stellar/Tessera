@@ -46,6 +46,20 @@ impl RocksLedger {
             .collect()
     }
 
+    /// Prefix scan for composite keys (ledger, asset, holder).
+    pub fn scan_prefix(&self, family: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, rocksdb::Error> {
+        let handle = self.db.cf_handle(family).expect("configured column family");
+        let mut out = Vec::new();
+        for item in self.db.iterator_cf(handle, IteratorMode::From(prefix, rocksdb::Direction::Forward)) {
+            let (key, value) = item?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
         let handle = self.db.cf_handle(family).expect("configured column family");
         self.db.get_cf(handle, key)
