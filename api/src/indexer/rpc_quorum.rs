@@ -22,6 +22,36 @@ use super::rpc_client::RpcClient;
 
 const LATENCY_WINDOW: usize = 128;
 
+/// A provider needs this many answered requests before it can be demoted.
+const DEMOTE_MIN_SAMPLES: u32 = 20;
+/// Below this success rate a provider is demoted.
+const DEMOTE_MIN_RELIABILITY: f64 = 0.5;
+/// A provider lagging the head by more than this many ledgers is demoted.
+const DEMOTE_MAX_LAG: u32 = 5;
+
+/// Splits inclusive gap ranges into batches of at most `max_batch` ledgers, so
+/// repair runs as bounded replay jobs and never holds up live head polling.
+/// A `max_batch` of zero is treated as one.
+pub fn plan_repairs(gaps: &[(u32, u32)], max_batch: u32) -> Vec<(u32, u32)> {
+    let batch = max_batch.max(1);
+    let mut plan = Vec::new();
+    for &(lo, hi) in gaps {
+        if lo > hi {
+            continue;
+        }
+        let mut start = lo;
+        loop {
+            let end = start.saturating_add(batch - 1).min(hi);
+            plan.push((start, end));
+            if end >= hi {
+                break;
+            }
+            start = end + 1;
+        }
+    }
+    plan
+}
+
 /// Returns the hash that at least `k` responses agree on, if any.
 ///
 /// With `k = 0` there is no quorum by definition, so this returns `None`.
@@ -111,6 +141,7 @@ impl ProviderScore {
 /// Hedged, quorum-checked ledger hash lookups across several providers.
 pub(crate) struct QuorumClient {
     providers: Vec<Arc<RpcClient>>,
+    scores: Mutex<Vec<ProviderScore>>,
     quorum: usize,
     latencies: Mutex<VecDeque<Duration>>,
     hedge_floor: Duration,
@@ -126,6 +157,7 @@ impl QuorumClient {
         hedge_ceil: Duration,
     ) -> Self {
         Self {
+            scores: Mutex::new(vec![ProviderScore::default(); providers.len()]),
             providers,
             quorum,
             latencies: Mutex::new(VecDeque::with_capacity(LATENCY_WINDOW)),
@@ -151,24 +183,67 @@ impl QuorumClient {
         }
     }
 
+    /// Provider indices to query: every provider not demoted. If fewer than
+    /// `quorum` remain, all providers are queried so quorum stays reachable.
+    fn active_indices(&self) -> Vec<usize> {
+        let scores: Vec<ProviderScore> = match self.scores.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
+        };
+        let active: Vec<usize> = (0..self.providers.len())
+            .filter(|index| {
+                !scores.get(*index).is_some_and(|score| {
+                    score.should_demote(DEMOTE_MIN_SAMPLES, DEMOTE_MIN_RELIABILITY, DEMOTE_MAX_LAG)
+                })
+            })
+            .collect();
+        if active.len() >= self.quorum {
+            active
+        } else {
+            (0..self.providers.len()).collect()
+        }
+    }
+
+    fn record_outcome(&self, index: usize, succeeded: bool) {
+        if let Ok(mut scores) = self.scores.lock() {
+            if let Some(score) = scores.get_mut(index) {
+                if succeeded {
+                    score.successes += 1;
+                } else {
+                    score.failures += 1;
+                }
+            }
+        }
+    }
+
+    /// Current score for each provider, in configured order.
+    pub(crate) fn provider_scores(&self) -> Vec<ProviderScore> {
+        match self.scores.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Returns the ledger hash for `sequence` once `quorum` providers agree.
     ///
-    /// Provider `i` is launched `i * hedge_delay` after the first, so the
-    /// first answer usually wins without waiting for every provider.
+    /// Provider slot `i` is launched `i * hedge_delay` after the first, so the
+    /// first answer usually wins without waiting for every provider. Demoted
+    /// providers are skipped unless too few remain for a quorum.
     pub(crate) async fn ledger_hash(&self, sequence: u32) -> Result<[u8; 32], String> {
         if self.providers.is_empty() {
             return Err("no RPC providers configured".to_string());
         }
+        let active = self.active_indices();
         let delay = self.current_hedge_delay();
         let mut tasks = JoinSet::new();
-        for (index, provider) in self.providers.iter().enumerate() {
-            let provider = Arc::clone(provider);
-            let offset = delay.saturating_mul(index as u32);
+        for (slot, &index) in active.iter().enumerate() {
+            let provider = Arc::clone(&self.providers[index]);
+            let offset = delay.saturating_mul(slot as u32);
             tasks.spawn(async move {
                 tokio::time::sleep(offset).await;
                 let started = Instant::now();
                 let result = provider.ledger_hash(sequence).await.map_err(|e| e.to_string());
-                (started.elapsed(), result)
+                (index, started.elapsed(), result)
             });
         }
 
@@ -176,7 +251,8 @@ impl QuorumClient {
         let mut failures = 0usize;
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((latency, Ok(hash))) => {
+                Ok((index, latency, Ok(hash))) => {
+                    self.record_outcome(index, true);
                     self.record_latency(latency);
                     hashes.push(hash);
                     if let Some(agreed) = quorum_hash(&hashes, self.quorum) {
@@ -184,16 +260,20 @@ impl QuorumClient {
                         return Ok(agreed);
                     }
                 }
-                Ok((_, Err(_))) | Err(_) => failures += 1,
+                Ok((index, _, Err(_))) => {
+                    self.record_outcome(index, false);
+                    failures += 1;
+                }
+                Err(_) => failures += 1,
             }
-            if hashes.len() + failures == self.providers.len() {
+            if hashes.len() + failures == active.len() {
                 break;
             }
         }
         Err(format!(
-            "no quorum for ledger {sequence}: {} of {} providers answered, need {} in agreement",
+            "no quorum for ledger {sequence}: {} of {} queried providers answered, need {} in agreement",
             hashes.len(),
-            self.providers.len(),
+            active.len(),
             self.quorum
         ))
     }
