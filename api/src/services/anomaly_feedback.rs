@@ -51,3 +51,42 @@ pub struct FeedbackRecord {
     pub label: AlertFeedback,
     pub submitted_by: String,
 }
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+type FeedbackTable = Mutex<HashMap<(String, String), FeedbackRecord>>;
+
+/// Process-wide label table, keyed by (alert id, admin). This is the in-process store used by the endpoint. The
+/// durable store is the `anomaly_feedback` table in the migration, and replacing this table with it is the next
+/// step, since the database handle is not yet part of the shared state.
+fn table() -> &'static FeedbackTable {
+    static TABLE: OnceLock<FeedbackTable> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stores a label. A later label from the same admin on the same alert replaces the earlier one.
+pub fn record_feedback(record: FeedbackRecord) {
+    let key = (record.alert_id.clone(), record.submitted_by.clone());
+    table().lock().unwrap_or_else(|e| e.into_inner()).insert(key, record);
+}
+
+/// Every label stored for an alert.
+pub fn labels_for(alert_id: &str) -> Vec<FeedbackRecord> {
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|r| r.alert_id == alert_id)
+        .cloned()
+        .collect()
+}
+
+/// Training weight for an alert: the mean of its labels' weights, or 1.0 when no admin has labelled it.
+pub fn alert_training_weight(alert_id: &str) -> f64 {
+    let labels = labels_for(alert_id);
+    if labels.is_empty() {
+        return 1.0;
+    }
+    labels.iter().map(|r| r.label.training_weight()).sum::<f64>() / labels.len() as f64
+}

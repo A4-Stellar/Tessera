@@ -287,6 +287,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(sep24::submit_kyc),
         )
         .route("/v1/admin/dlq/retry", axum::routing::post(dlq::retry))
+        // Issue #46: admin labels on anomaly alerts.
+        .route(
+            "/v1/admin/security/anomalies/:id/feedback",
+            axum::routing::post(security::feedback),
+        )
         // Issue #475: other-chain watchers report packet sends/receipts.
         .route(
             "/v1/admin/bridge/observations",
