@@ -30,6 +30,7 @@ mod middleware;
 mod models;
 mod routes;
 pub mod rsocket;
+mod rsocket_stream;
 mod security;
 mod services;
 pub mod storage;
