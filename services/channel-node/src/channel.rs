@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::collections::HashMap;
 use thiserror::Error;
+use serde_json::json;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelTelemetry { pub channel_id: String, pub sequence: u64, pub balance_a: i64, pub balance_b: i64, pub total_capacity: i64, pub finalized: bool }
 
 #[derive(Error, Debug)]
 pub enum ChannelError {
@@ -196,6 +200,15 @@ impl ChannelManager {
 
     pub fn get_channel(&self, channel_id: &[u8; 32]) -> Option<&Channel> {
         self.channels.get(channel_id)
+    }
+
+    pub fn telemetry(&self, channel_id: &[u8; 32]) -> Option<ChannelTelemetry> {
+        let c = self.channels.get(channel_id)?;
+        Some(ChannelTelemetry { channel_id: hex::encode(channel_id), sequence: c.sequence, balance_a: c.balance_a, balance_b: c.balance_b, total_capacity: c.total_capacity, finalized: c.sig_a.is_some() && c.sig_b.is_some() })
+    }
+
+    pub fn telemetry_json(&self, channel_id: &[u8; 32]) -> Option<serde_json::Value> {
+        self.telemetry(channel_id).map(|t| json!(t))
     }
 
     /// Get the current state ready for on-chain settlement
