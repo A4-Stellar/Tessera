@@ -136,16 +136,24 @@ pub async fn replay_forensics(
 
     // 4. Collect Contract Events from Event Store / Snapshot
     let snapshot = state.snapshot();
-    let events: Vec<_> = snapshot
+    // Live events from the snapshot, then archived events for the same range (issue #48).
+    let mut events: Vec<crate::models::Event> = snapshot
         .events
         .iter()
-        .filter(|e| {
-            e.contract_id == query.contract_id
-                && e.ledger >= query.from_ledger
-                && e.ledger <= query.to_ledger
-        })
+        .filter(|e| e.contract == query.contract_id && e.ledger >= query.from_ledger && e.ledger <= query.to_ledger)
         .cloned()
         .collect();
+    if let Some(store) = crate::indexer::archive_store::ArchiveStore::from_env() {
+        let archived = store
+            .load_events(Some(&query.contract_id), Some(query.to_ledger), None)
+            .map_err(|e| ApiError::Unavailable(format!("archive read failed: {e:?}")))?;
+        let seen: std::collections::HashSet<u64> = events.iter().map(|e| e.id).collect();
+        events.extend(
+            archived
+                .into_iter()
+                .filter(|e| e.ledger >= query.from_ledger && e.ledger <= query.to_ledger && !seen.contains(&e.id)),
+        );
+    }
 
     // 5. In-Memory State Machine Reconstruction
     let hasher = Arc::new(CanonicalSha256Hasher);
@@ -174,9 +182,9 @@ pub async fn replay_forensics(
         if let Some(ledger_events) = events_by_ledger.get(&seq) {
             for ev in ledger_events {
                 total_replayed += 1;
-                let key = ev.topic.as_bytes().to_vec();
+                let key = ev.event_type.as_bytes().to_vec();
                 let old_val = current_entries.get(&key).cloned();
-                let new_val = Some(ev.value.to_string().into_bytes());
+                let new_val = Some(ev.data.to_string().into_bytes());
 
                 changes.push(StateChange {
                     key: key.clone(),
