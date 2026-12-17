@@ -16,6 +16,7 @@ pub mod holders;
 pub mod meta;
 pub mod portfolio;
 pub mod privacy;
+pub mod regulatory;
 pub mod proofs;
 pub mod search;
 pub mod security;
@@ -308,6 +309,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(sep24::submit_kyc),
         )
         .route("/v1/admin/dlq/retry", axum::routing::post(dlq::retry))
+        // Issue #72: FATF Travel Rule / MAS regulatory report generation.
+        .route(
+            "/v1/admin/regulatory/fatf-travel-rule",
+            axum::routing::post(regulatory::fatf_travel_rule),
+        )
         // Issue #47: GDPR cryptographic erasure.
         .route(
             "/v1/admin/privacy/erase/:subject_id",
