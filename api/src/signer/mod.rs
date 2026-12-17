@@ -4,13 +4,16 @@
 //! scheduled writes — daily dividend distributions, rent payouts and registry
 //! updates. Those are submitted by a trusted backend job, and the keys that
 //! authorise them must never live in an environment variable. See
-//! [`kms`] for the HSM / AWS KMS signing path.
+//! [`kms`] for the HSM / AWS KMS signing path, and [`policy`] for the pre-signing
+//! check that refuses any envelope outside the job's allowlist.
 
 pub mod kms;
 pub mod kms_adapter;
+pub mod policy;
 
 pub use kms::{
     ed25519_public_key_from_spki, envelope_digest, network_id, AwsCredentials, AwsKmsClient,
     KmsClient, KmsError, KmsSignRequest, KmsSignResponse, KmsSigner, MessageType, SecretBytes,
     SignerError, SigningAlgorithm, MAINNET_PASSPHRASE, MAX_SIGNATURES, TESTNET_PASSPHRASE,
 };
+pub use policy::{PolicyRule, PolicySignError, PolicyViolation, SigningPolicy, SpendTracker};
