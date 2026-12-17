@@ -58,7 +58,6 @@ rocksdb = "0.22"
 pulsar = { version = "6.9", features = ["tokio", "lz4", "snap", "zstd", "compression"] }
 # Issue #469: compressed EigenDA blobs and disperser payload encoding.
 zstd = "0.13"
-base64 = "0.22"
 mpc-signer = { path = "../services/mpc-signer" }
 ed25519-dalek = { version = "2", default-features = false, features = ["rand_core"] }
 # ed25519-dalek 2.x signs with rand_core 0.6's CryptoRng; the repository's
