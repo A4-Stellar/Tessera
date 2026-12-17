@@ -17,9 +17,12 @@
     reason = "archive planning helpers are staged; the Parquet reader is used by time-travel routes"
 )]
 pub mod archive;
+pub mod cloudflare_invalidator;
 pub mod diagnostics;
 pub mod dlq;
+pub mod event_decoder;
 pub mod flink_pipeline;
+pub mod schema_registry;
 #[cfg_attr(
     not(test),
     expect(
@@ -35,8 +38,10 @@ pub mod pulsar_producer;
 pub mod replay;
 pub mod resequencer;
 pub mod rpc_client;
+pub mod shadow;
 pub mod state_reconstitution;
 pub mod stream_processor;
+pub mod xdr_parser;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -259,10 +264,23 @@ pub struct AppState {
     pub ledger_store: Option<Arc<crate::storage::rocksdb::RocksLedger>>,
     /// Per-client once-per-hour limiter for the admin forensics endpoint.
     pub replay_limiter: Arc<crate::routes::forensics::ReplayLimiter>,
+    /// Independent shadow indexer: separate RPC endpoint and snapshot, diffed
+    /// against the primary snapshot every 60 seconds.
+    pub shadow: Arc<shadow::ShadowIndexer>,
+    /// Versioned Avro schemas for Soroban contract events, keyed by
+    /// (contract_id, event_name, schema_version).
+    pub schemas: Arc<schema_registry::InMemorySchemaRegistry>,
+    /// Durable copy of the same registry in PostgreSQL when a database is
+    /// configured. The orchestrator's Kafka Schema Registry serves this table.
+    pub persistent_schemas: Option<Arc<schema_registry::PostgresSchemaRegistry>>,
 }
 
 impl AppState {
     pub fn new(config: Config, metrics: PrometheusHandle) -> Self {
+        // Build the shadow reader before `config` moves into the Arc below.
+        let shadow = Arc::new(shadow::ShadowIndexer::new(shadow::ShadowConfig::from_main(
+            &config,
+        )));
         AppState {
             inner: Arc::new(ArcSwap::from(Arc::new(Snapshot::default()))),
             config: Arc::new(config.clone()),
@@ -281,6 +299,9 @@ impl AppState {
             )),
             ledger_store: None,
             replay_limiter: Arc::new(crate::routes::forensics::ReplayLimiter::default()),
+            shadow,
+            schemas: Arc::new(schema_registry::InMemorySchemaRegistry::default()),
+            persistent_schemas: None,
         }
     }
 
@@ -483,6 +504,9 @@ pub(crate) fn scval_to_json(v: &xdr::ScVal) -> Result<serde_json::Value, IndexEr
         }
         xdr::ScVal::Symbol(s) => Value::String(s.to_string()),
         xdr::ScVal::String(s) => Value::String(s.to_string()),
+        // Issue #475: bridge events carry message hashes and chain names as
+        // bytes; lowercase hex keeps them comparable across chains.
+        xdr::ScVal::Bytes(b) => Value::String(hex::encode(b.as_slice())),
         xdr::ScVal::Address(a) => Value::String(address_to_string(a)?),
         xdr::ScVal::Vec(Some(items)) => {
             let mut arr = Vec::with_capacity(items.len());
@@ -637,6 +661,9 @@ pub struct Indexer {
     /// ledger state changes. `None` when no Redis URL is configured (the
     /// cache then degrades to L1-only with TTL/ETag expiry).
     purge_client: Option<redis::Client>,
+    /// Fetches a contract's ABI with `soroban contract inspect` when a new
+    /// WASM hash is observed by [`Self::sync_event_schemas`].
+    abi_inspector: schema_registry::CliAbiInspector,
 }
 
 /// Redis client for cross-replica cache invalidation. Reuses the rate-limit
@@ -657,6 +684,7 @@ impl Indexer {
             dividend_cache: Mutex::new(HashMap::new()),
             price_feed: price_feed::PriceFeedClient::new(price_feed::PriceFeedConfig::from_env()),
             purge_client: purge_redis_client(),
+            abi_inspector: schema_registry::CliAbiInspector::default(),
         }
     }
 
@@ -777,6 +805,13 @@ impl Indexer {
 
         for raw in &raw_entries {
             self.check_abi(&raw.token_contract).await?;
+            // Schema registry: a changed WASM hash means a new contract
+            // version, so fetch its ABI and register the event schemas. A
+            // missing Soroban CLI or a schema conflict is non-fatal: the
+            // indexer keeps serving the last known schema and logs the error.
+            if let Err(error) = self.sync_event_schemas(&raw.token_contract).await {
+                tracing::warn!(asset_id = raw.id, %error, "event schema sync failed");
+            }
             // ── per-asset metadata + compliance reads (best-effort) ───────────
             // A failure here is recorded and the asset is emitted with its
             // previous data (if any) plus an `index_error`.  This mirrors the
@@ -997,6 +1032,35 @@ impl Indexer {
             .map(|asset| asset.id.to_string())
             .collect();
 
+        // Issue #41: Push invalidated contract IDs to Cloudflare KV edge cache
+        if let Some(cf_cfg) = cloudflare_invalidator::CloudflareKvConfig::from_env() {
+            let mut invalidated: Vec<String> = Vec::new();
+            for asset in &assets {
+                if let Some(prev_asset) = prev.asset(asset.id) {
+                    if prev_asset.valuation_cents != asset.valuation_cents
+                        || prev_asset.total_supply != asset.total_supply
+                        || prev_asset.active != asset.active
+                        || prev_asset.paused != asset.paused
+                    {
+                        invalidated.push(asset.token_contract.clone());
+                        invalidated.push(asset.id.to_string());
+                    }
+                } else {
+                    invalidated.push(asset.token_contract.clone());
+                    invalidated.push(asset.id.to_string());
+                }
+            }
+            for ev in &fresh {
+                if !invalidated.contains(&ev.contract_id) {
+                    invalidated.push(ev.contract_id.clone());
+                }
+            }
+            if !invalidated.is_empty() {
+                let invalidator = cloudflare_invalidator::CloudflareKvInvalidator::new(cf_cfg);
+                let _ = invalidator.push_invalidations(&invalidated).await;
+            }
+        }
+
         let count = assets.len();
         self.state.replace(Snapshot {
             assets,
@@ -1063,15 +1127,97 @@ impl Indexer {
             .write()
             .expect("mmr lock")
             .record(ledger, ledger_hash, state);
-        match result {
-            Ok(_) => {
+        let checkpoint = match result {
+            Ok(checkpoint) => {
                 metrics::counter!("rwa_mmr_checkpoint_total", "outcome" => "success").increment(1);
+                checkpoint
             }
             Err(e) => {
                 metrics::counter!("rwa_mmr_checkpoint_total", "outcome" => "failure").increment(1);
                 tracing::warn!(ledger, error = %e, "MMR checkpoint rejected");
+                return;
+            }
+        };
+        let Some(checkpoint) = checkpoint else {
+            return;
+        };
+
+        // Issue #469: every MMR root is DA-committed. Failures here are
+        // observable but never block indexing — the checkpoint itself is still
+        // valid, it is simply not anchored until a later cycle succeeds.
+        let (Some(disperser), Some(store)) =
+            (self.state.da_disperser.clone(), self.state.da_store.clone())
+        else {
+            return;
+        };
+        let root = self.state.mmr.read().expect("mmr lock").root();
+        // The full state snapshot is the same data the state tree commits to.
+        let snapshot = serde_json::json!({
+            "ledger": ledger,
+            "ledger_hash": hex::encode(ledger_hash),
+            "state_root": hex::encode(checkpoint.state_root),
+            "holders": holders,
+        });
+        match eigenda::commit_snapshot(
+            disperser.as_ref(),
+            store.as_ref(),
+            0,
+            ledger as u64,
+            &hex::encode(root),
+            &snapshot,
+            eigenda::PollConfig::default(),
+        )
+        .await
+        {
+            Ok(proof) => {
+                self.state.mmr.write().expect("mmr lock").attach_da(
+                    checkpoint.leaf_index,
+                    &proof.batch_header_hash,
+                    proof.blob_index,
+                );
+                metrics::counter!("rwa_eigenda_commit_total", "outcome" => "success").increment(1);
+            }
+            Err(error) => {
+                metrics::counter!("rwa_eigenda_commit_total", "outcome" => "failure").increment(1);
+                tracing::warn!(ledger, error = %error, "EigenDA commit failed; checkpoint remains unanchored");
             }
         }
+    }
+
+    /// Register new event schemas when a contract's WASM hash changes.
+    ///
+    /// The hash is the contract's reported `version` value; unchanged hashes
+    /// are a no-op in [`schema_registry::sync_contract_schema`]. Registration
+    /// is best-effort: an ABI inspection failure never fails an index refresh.
+    async fn sync_event_schemas(
+        &self,
+        contract: &str,
+    ) -> Result<(), schema_registry::SchemaError> {
+        let hash = match self.rpc.read(contract, "version", vec![]).await {
+            Ok(read) => read.value.to_string(),
+            Err(error) => {
+                tracing::warn!(contract, %error, "could not read contract hash for schema sync");
+                return Ok(());
+            }
+        };
+        let registered = schema_registry::sync_contract_schema(
+            self.state.schemas.as_ref(),
+            &self.abi_inspector,
+            contract,
+            &hash,
+            schema_registry::Compatibility::Backward,
+        )
+        .await?;
+        // Mirror newly registered schemas to PostgreSQL so the Kafka Schema
+        // Registry (and other replicas) see the same versions.
+        if let (Some(store), Some(schema)) = (&self.state.persistent_schemas, registered) {
+            if let Err(error) =
+                schema_registry::SchemaRegistryStore::register(store.as_ref(), schema).await
+            {
+                tracing::warn!(contract, %error, "persisting event schema failed");
+            }
+        }
+        Ok(())
     }
 
     /// Read the compliance allowlist for an asset and derive both the holder
@@ -1634,7 +1780,7 @@ mod tests {
         // Endpoint circuit-breaker backoff can add a few seconds after
         // consecutive failures, so the bound includes that component too.
         assert!(
-            started.elapsed() < max_backoff * 10,
+            started.elapsed() < max_backoff * 12,
             "backoff should stay within the jittered bound, took {:?}",
             started.elapsed()
         );

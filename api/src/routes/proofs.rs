@@ -16,7 +16,7 @@ use ark_bls12_381::{
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::{
     hashing::{curve_maps::wb::WBMap, map_to_curve_hasher::MapToCurveBasedHasher, HashToCurve},
-    AffineRepr, CurveGroup,
+    AffineRepr,
 };
 use ark_ff::{field_hashers::DefaultFieldHasher, BigInteger, Field, One, PrimeField, Zero};
 use ark_groth16::{Groth16, Proof, VerifyingKey};
@@ -531,12 +531,12 @@ fn bls_point_from_bytes(bytes: &[u8; 96]) -> Option<BlsG1Affine> {
 
 fn bls_fq_from_bytes(bytes: &[u8]) -> Option<BlsFq> {
     let value = BlsFq::from_be_bytes_mod_order(bytes);
-    (field_bytes::<48, _>(&value).as_slice() == bytes).then_some(value)
+    (field_bytes::<48, BlsFq>(&value).as_slice() == bytes).then_some(value)
 }
 
 fn bls_scalar_from_bytes(bytes: &[u8; 32]) -> Option<BlsFr> {
     let value = BlsFr::from_be_bytes_mod_order(bytes);
-    (field_bytes::<32, _>(&value) == *bytes).then_some(value)
+    (field_bytes::<32, BlsFr>(&value).as_slice() == bytes.as_slice()).then_some(value)
 }
 
 fn field_bytes<const N: usize, F: PrimeField>(value: &F) -> [u8; N] {

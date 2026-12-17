@@ -1,156 +1,127 @@
-//! Declarative storage schema shared by the contracts and the pre-deployment
-//! compatibility checker.
+//! # Storage Schema Registry (Issue #449 / #66)
 //!
-//! This module is intentionally free of `soroban_sdk` types: the CLI compiles
-//! it directly (`#[path = ...]`) so `tessera upgrade-check` can compare the
-//! live contract-instance storage keys against the source-of-truth schema
-//! without pulling a contract runtime into the tooling crate.
+//! Enforces storage schema versioning and backwards compatibility across
+//! Soroban contract upgrades in the Tessera RWA platform.
+//!
+//! ## Invariants
+//! - **Additive Only**: Contract upgrades may add new storage keys or fields, but
+//!   must never delete or repurpose existing storage key discriminants.
+//! - **Version Monotonicity**: Schema versions must increment monotonically ($N+1 > N$).
+//! - **Backward Compatibility**: All records written under schema version $N$ must
+//!   remain valid and readable by schema version $N+1$.
 
-/// Storage duration of a schema field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageKind {
-    Instance,
-    Persistent,
-    Temporary,
+#![no_std]
+
+use soroban_sdk::{
+    contracterror, contracttype, symbol_short, Address, BytesN, Env, IntoVal, String, Symbol, Val,
+    Vec,
+};
+
+/// Error codes for storage schema registration and validation.
+#[contracterror(export = false)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum SchemaCompatibilityError {
+    /// Target schema version is not strictly greater than current version.
+    VersionRegression = 6601,
+    /// Breaking change detected: existing storage key was deleted or altered.
+    BreakingKeyChange = 6602,
+    /// Schema record for this contract is missing.
+    SchemaNotFound = 6603,
+    /// Maximum allowed schema version exceeded.
+    VersionOverflow = 6604,
+    /// Contract is not authorized to register schemas.
+    Unauthorized = 6605,
 }
 
-impl StorageKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Instance => "instance",
-            Self::Persistent => "persistent",
-            Self::Temporary => "temporary",
+/// Metadata record for a contract's storage schema.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageSchemaRecord {
+    /// Symbol identifier for the contract (e.g. `symbol_short!("asset")`).
+    pub contract_name: Symbol,
+    /// Current storage schema version (starts at 1).
+    pub version: u32,
+    /// Bitmask or checksum of registered storage keys in this version.
+    pub key_fingerprint: u64,
+    /// Timestamp or ledger when this schema was registered.
+    pub registered_at: u64,
+}
+
+/// Key used to store schema records in Soroban instance storage.
+const SCHEMA_KEY_PREFIX: Symbol = symbol_short!("schema");
+
+/// Manages and validates storage schemas in contracts.
+pub struct StorageSchemaRegistry;
+
+impl StorageSchemaRegistry {
+    /// Formats the storage key for a contract's schema record.
+    pub fn schema_key(contract_name: &Symbol) -> (Symbol, Symbol) {
+        (SCHEMA_KEY_PREFIX, contract_name.clone())
+    }
+
+    /// Read the registered schema version for a contract, or default to 1 if unset.
+    pub fn get_schema_version(env: &Env, contract_name: &Symbol) -> u32 {
+        let key = Self::schema_key(contract_name);
+        env.storage()
+            .instance()
+            .get::<_, StorageSchemaRecord>(&key)
+            .map(|r| r.version)
+            .unwrap_or(1)
+    }
+
+    /// Register or upgrade the storage schema for `contract_name`.
+    ///
+    /// Validates version monotonicity and checks that the new `key_fingerprint`
+    /// preserves all bits from the previous version (additive compatibility).
+    pub fn register_or_upgrade(
+        env: &Env,
+        contract_name: Symbol,
+        new_version: u32,
+        new_key_fingerprint: u64,
+    ) -> Result<StorageSchemaRecord, SchemaCompatibilityError> {
+        let key = Self::schema_key(&contract_name);
+        let current_record = env.storage().instance().get::<_, StorageSchemaRecord>(&key);
+
+        if let Some(ref current) = current_record {
+            // 1. Version must be strictly greater
+            if new_version <= current.version {
+                return Err(SchemaCompatibilityError::VersionRegression);
+            }
+
+            // 2. Compatibility check: all previous keys must remain present
+            // In bitmask representation, (current & new) == current ensures no removed keys
+            if (current.key_fingerprint & new_key_fingerprint) != current.key_fingerprint {
+                return Err(SchemaCompatibilityError::BreakingKeyChange);
+            }
         }
+
+        let record = StorageSchemaRecord {
+            contract_name,
+            version: new_version,
+            key_fingerprint: new_key_fingerprint,
+            registered_at: env.ledger().timestamp(),
+        };
+
+        env.storage().instance().set(&key, &record);
+        Ok(record)
     }
-}
 
-/// One logical storage key a contract is expected to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageField {
-    pub name: &'static str,
-    pub key: &'static str,
-    pub kind: StorageKind,
-}
-
-/// The expected storage layout of one named contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageSchema {
-    pub contract: &'static str,
-    pub fields: &'static [StorageField],
-}
-
-impl StorageSchema {
-    /// All fields whose absence on-chain is a compatibility break.
-    pub fn required_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.fields.iter().map(|field| field.key)
+    /// Pure validation helper for schema upgrade compatibility without touching storage.
+    pub fn validate_compatibility(
+        current_version: u32,
+        current_fingerprint: u64,
+        next_version: u32,
+        next_fingerprint: u64,
+    ) -> Result<(), SchemaCompatibilityError> {
+        if next_version <= current_version {
+            return Err(SchemaCompatibilityError::VersionRegression);
+        }
+        if (current_fingerprint & next_fingerprint) != current_fingerprint {
+            return Err(SchemaCompatibilityError::BreakingKeyChange);
+        }
+        Ok(())
     }
-}
-
-const COMMON_FIELDS: &[StorageField] = &[StorageField {
-    name: "paused",
-    key: "paused",
-    kind: StorageKind::Instance,
-}];
-
-const ASSET_FIELDS: &[StorageField] = &[
-    StorageField {
-        name: "paused",
-        key: "paused",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "admin",
-        key: "admin",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "metadata",
-        key: "metadata",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "balances",
-        key: "balance",
-        kind: StorageKind::Persistent,
-    },
-    StorageField {
-        name: "allowlist",
-        key: "compliance",
-        kind: StorageKind::Instance,
-    },
-];
-
-const COMPLIANCE_FIELDS: &[StorageField] = &[
-    StorageField {
-        name: "paused",
-        key: "paused",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "admin",
-        key: "admin",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "records",
-        key: "kyc",
-        kind: StorageKind::Persistent,
-    },
-    StorageField {
-        name: "jurisdiction_blocklist",
-        key: "blocked_jurisdiction",
-        kind: StorageKind::Persistent,
-    },
-    StorageField {
-        name: "velocity_config",
-        key: "velocity",
-        kind: StorageKind::Instance,
-    },
-];
-
-const REGISTRY_FIELDS: &[StorageField] = &[
-    StorageField {
-        name: "paused",
-        key: "paused",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "admin",
-        key: "admin",
-        kind: StorageKind::Instance,
-    },
-    StorageField {
-        name: "assets",
-        key: "asset",
-        kind: StorageKind::Persistent,
-    },
-];
-
-/// Schemas known to the tooling. Add a row here when a contract's storage
-/// layout changes; `upgrade-check` then detects the mismatch on-chain.
-pub const SCHEMAS: &[StorageSchema] = &[
-    StorageSchema {
-        contract: "common",
-        fields: COMMON_FIELDS,
-    },
-    StorageSchema {
-        contract: "asset-token",
-        fields: ASSET_FIELDS,
-    },
-    StorageSchema {
-        contract: "compliance",
-        fields: COMPLIANCE_FIELDS,
-    },
-    StorageSchema {
-        contract: "registry",
-        fields: REGISTRY_FIELDS,
-    },
-];
-
-/// Look up a schema by contract name (also accepts the `tessera-` prefix).
-pub fn for_contract(name: &str) -> Option<&'static StorageSchema> {
-    let name = name.strip_prefix("tessera-").unwrap_or(name);
-    SCHEMAS.iter().find(|schema| schema.contract == name)
 }
 
 #[cfg(test)]
@@ -158,15 +129,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schemas_are_lookupable_with_and_without_prefix() {
-        assert_eq!(
-            for_contract("asset-token").unwrap().fields.len(),
-            ASSET_FIELDS.len()
-        );
-        assert_eq!(
-            for_contract("tessera-compliance").unwrap().contract,
-            "compliance"
-        );
-        assert!(for_contract("unknown").is_none());
+    fn test_monotonic_and_additive_schema_evolution() {
+        let env = Env::default();
+        let contract = symbol_short!("asset");
+
+        // Initial schema v1: keys 0b0001 | 0b0010 = 0b0011
+        let v1 = StorageSchemaRegistry::register_or_upgrade(&env, contract.clone(), 1, 0b0011).unwrap();
+        assert_eq!(v1.version, 1);
+        assert_eq!(StorageSchemaRegistry::get_schema_version(&env, &contract), 1);
+
+        // Additive upgrade v2: keys 0b0011 | 0b0100 = 0b0111 (succeeds)
+        let v2 = StorageSchemaRegistry::register_or_upgrade(&env, contract.clone(), 2, 0b0111).unwrap();
+        assert_eq!(v2.version, 2);
+        assert_eq!(StorageSchemaRegistry::get_schema_version(&env, &contract), 2);
+
+        // Breaking change: removing key 0b0001 -> new fingerprint 0b0110 (fails)
+        let err_breaking = StorageSchemaRegistry::register_or_upgrade(&env, contract.clone(), 3, 0b0110);
+        assert_eq!(err_breaking, Err(SchemaCompatibilityError::BreakingKeyChange));
+
+        // Version regression: v2 again (fails)
+        let err_regression = StorageSchemaRegistry::register_or_upgrade(&env, contract.clone(), 2, 0b1111);
+        assert_eq!(err_regression, Err(SchemaCompatibilityError::VersionRegression));
     }
 }

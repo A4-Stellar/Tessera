@@ -19,7 +19,7 @@ def load_budget(path: Path) -> dict:
     with path.open(encoding="utf-8") as handle:
         data = json.load(handle)
     return {
-        "default": int(data.get("default", 131072)),
+        "default": int(data.get("default", 65536)),
         "contracts": {
             str(name): int(limit) for name, limit in data.get("contracts", {}).items()
         },

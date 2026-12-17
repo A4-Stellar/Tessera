@@ -12,7 +12,7 @@ use crate::options::UpgradeCheckArgs;
 // The CLI only reads a subset of the schema (contract keys); storage kinds
 // and their labels are for contract-side/tooling consumers.
 #[allow(dead_code)]
-#[path = "../../contracts/common/src/storage_schema.rs"]
+#[path = "../../contracts/common/src/storage_schema_static.rs"]
 mod storage_schema;
 
 fn repo_root() -> &'static Path {
@@ -70,16 +70,16 @@ fn key_to_string(value: &stellar_xdr::curr::ScVal) -> String {
 fn size_budget(contract: &str) -> u64 {
     let path = repo_root().join("contracts/size_budget.json");
     let Ok(bytes) = std::fs::read(path) else {
-        return 131_072;
+        return 65_536;
     };
     let Ok(budget) = serde_json::from_slice::<Value>(&bytes) else {
-        return 131_072;
+        return 65_536;
     };
     budget
         .pointer(&format!("/contracts/{contract}"))
         .and_then(Value::as_u64)
         .or_else(|| budget.get("default").and_then(Value::as_u64))
-        .unwrap_or(131_072)
+        .unwrap_or(65_536)
 }
 
 /// Fetch the live contract instance and WASM code and compare them with the
@@ -226,8 +226,8 @@ mod tests {
 
     #[test]
     fn size_budget_uses_repo_file() {
-        assert_eq!(size_budget("asset-token"), 131_072);
-        assert_eq!(size_budget("unknown-contract"), 131_072);
+        assert_eq!(size_budget("asset-token"), 65_536);
+        assert_eq!(size_budget("unknown-contract"), 65_536);
     }
 
     #[test]

@@ -46,6 +46,10 @@ pub enum CliError {
     },
     /// Invalid or missing configuration (RPC URL, signer endpoint, …).
     Config(String),
+    /// `docker compose` could not be launched or exited non-zero.
+    Sandbox(String),
+    /// `dev` environment command failed.
+    Dev(String),
 }
 
 impl Display for CliError {
@@ -104,6 +108,8 @@ impl Display for CliError {
                 stderr.trim()
             ),
             Self::Config(message) => write!(formatter, "configuration error: {message}"),
+            Self::Sandbox(message) => write!(formatter, "sandbox error: {message}"),
+            Self::Dev(message) => write!(formatter, "dev environment error: {message}"),
         }
     }
 }

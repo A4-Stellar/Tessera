@@ -4,6 +4,8 @@ mod generator;
 mod options;
 mod upgrade_check;
 mod verify;
+pub mod dev;
+mod sandbox;
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -13,8 +15,9 @@ use clap::{Parser, Subcommand};
 pub use error::CliError;
 pub use generator::{generate_project, validate_project_name, ProjectConfig};
 pub use options::{
-    resolve_choices, AssetType, ComplianceModel, DeployArgs, DividendStrategy, InitArgs,
-    ProjectChoices, UpgradeCheckArgs, VerifyArgs,
+    resolve_choices, AssetType, ComplianceModel, DeployArgs, DevArgs, DividendStrategy, InitArgs,
+    ProjectChoices, SandboxArgs, SandboxCommand, SandboxStartArgs, SandboxStopArgs,
+    UpgradeCheckArgs, VerifyArgs,
 };
 
 #[derive(Debug, Parser)]
@@ -38,6 +41,10 @@ pub enum Command {
     Verify(VerifyArgs),
     /// Prepare a threshold-signed contract deployment.
     Deploy(DeployArgs),
+    /// Start and stop the isolated regulatory sandbox (issue #468).
+    Sandbox(SandboxArgs),
+    /// Start the local development environment.
+    Dev(DevArgs),
 }
 
 pub fn run() -> Result<(), CliError> {
@@ -59,6 +66,11 @@ pub fn run_cli<C: BufRead, W: Write>(
         Command::UpgradeCheck(args) => upgrade_check::run(&args, output),
         Command::Verify(args) => verify::run(&args, output),
         Command::Deploy(args) => deploy::run(&args, input, output),
+        Command::Sandbox(args) => match args.command {
+            SandboxCommand::Start(start_args) => sandbox::start(&start_args, output),
+            SandboxCommand::Stop(stop_args) => sandbox::stop(&stop_args, output),
+        },
+        Command::Dev(args) => dev::run_dev(args),
     }
 }
 
@@ -107,5 +119,63 @@ mod tests {
         assert_eq!(args.compliance_model.as_deref(), Some("kyc"));
         assert_eq!(args.dividend_strategy.as_deref(), Some("proportional"));
         assert!(args.non_interactive);
+    }
+
+    #[test]
+    fn parses_sandbox_start_command() {
+        let cli = Cli::try_parse_from([
+            "tessera",
+            "sandbox",
+            "start",
+            "--tenant",
+            "acme-1",
+            "--assets",
+            "100",
+            "--holders",
+            "200",
+            "--seed",
+            "7",
+            "--print-only",
+        ])
+        .expect("sandbox start should parse");
+        let Command::Sandbox(args) = cli.command else {
+            panic!("expected sandbox command");
+        };
+        let SandboxCommand::Start(start) = args.command else {
+            panic!("expected sandbox start");
+        };
+        assert_eq!(start.tenant, "acme-1");
+        assert_eq!(start.assets, 100);
+        assert_eq!(start.holders, 200);
+        assert_eq!(start.seed, Some(7));
+        assert!(start.print_only);
+        assert!(start.wait);
+    }
+
+    #[test]
+    fn parses_dev_command_with_custom_flags() {
+        let cli = Cli::try_parse_from([
+            "tessera-cli",
+            "dev",
+            "--api-port",
+            "8081",
+            "--rpc-url",
+            "http://localhost:8000",
+            "--docs-port",
+            "3001",
+            "--no-docker",
+            "--skip-docs",
+            "--once",
+        ])
+        .expect("dev command should parse");
+        let Command::Dev(args) = cli.command else {
+            panic!("expected dev command");
+        };
+        assert_eq!(args.api_port, 8081);
+        assert_eq!(args.rpc_url, "http://localhost:8000");
+        assert_eq!(args.docs_port, 3001);
+        assert!(args.no_docker);
+        assert!(args.skip_docs);
+        assert!(args.once);
     }
 }
