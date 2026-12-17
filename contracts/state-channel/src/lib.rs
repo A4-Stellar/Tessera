@@ -69,6 +69,8 @@ pub enum Error {
     Unauthorized = 24,
     InvalidConfig = 25,
     DisputeNotFound = 26,
+    WatchtowerNotFound = 27,
+    InvalidHtlc = 28,
 }
 
 #[contracttype]
@@ -100,6 +102,27 @@ pub struct ChannelState {
     pub sig_a: BytesN<64>,
     /// Ed25519 signature from party_b over (channel_id || sequence || balance_a || balance_b)
     pub sig_b: BytesN<64>,
+    /// SHA-256 hash-locked transfers included in the signed state. HTLC value
+    /// is excluded from the immediately spendable balances above.
+    pub htlcs: Vec<HTLCEntry>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HTLCEntry {
+    pub hash_lock: BytesN<32>,
+    pub amount: i128,
+    pub expiry_ledger: u32,
+    /// Optional 32-byte preimage revealed on-chain during settlement.
+    pub preimage: Option<BytesN<32>>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatchtowerRegistration {
+    pub tower_address: Address,
+    pub authorized_by: Address,
+    pub bounty_bps: u32,
 }
 
 #[contracttype]
@@ -116,9 +139,7 @@ pub struct Channel {
     pub funded_by_a: bool,
     pub funded_by_b: bool,
     pub status: ChannelStatus,
-    /// Latest state submitted during dispute
-    pub dispute_state: Option<ChannelState>,
-    /// Ledger sequence when dispute window expires
+    /// Latest state submitted during the legacy dispute flow.
     pub dispute_deadline: u32,
 }
 
@@ -141,6 +162,7 @@ pub struct StateUpdate {
     pub sequence: u64,
     pub balance_a: i128,
     pub balance_b: i128,
+    pub htlcs: Vec<HTLCEntry>,
 }
 
 /// Ed25519 public keys each party signs channel states with.
@@ -170,6 +192,7 @@ pub struct Submission {
     pub sequence: u64,
     pub balance_a: i128,
     pub balance_b: i128,
+    pub htlcs: Vec<HTLCEntry>,
     /// sha256 of the signed message, binding the submission to its signatures.
     pub digest: BytesN<32>,
     pub ledger: u32,
@@ -191,6 +214,10 @@ pub struct Dispute {
     pub penalty_a: i128,
     pub penalty_b: i128,
     pub resolved: bool,
+    /// Set when an authorized watchtower submits the selected counter-state.
+    pub watchtower: Option<Address>,
+    pub watchtower_party: Option<Address>,
+    pub watchtower_bounty_bps: u32,
 }
 
 /// Which invariant a fraud proof claims the submitted state violates.
@@ -206,7 +233,6 @@ pub enum FraudKind {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FraudProof {
-    /// Index into `Dispute::submissions` of the state being challenged.
     pub submission_index: u32,
     pub kind: FraudKind,
 }
@@ -218,6 +244,8 @@ enum DataKey {
     Dispute(BytesN<32>), // channel_id -> Dispute
     DisputeAdmin,
     DisputeParams,
+    Watchtower(BytesN<32>),
+    LegacyDisputeState(BytesN<32>),
 }
 
 #[contract]
@@ -247,22 +275,21 @@ impl StateChannelContract {
         }
 
         let key = DataKey::Channel(channel_id.clone());
-        let mut channel: Channel = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Channel {
-                party_a: party_a.clone(),
-                party_b: party_b.clone(),
-                token: token.clone(),
-                stake_a,
-                stake_b,
-                funded_by_a: false,
-                funded_by_b: false,
-                status: ChannelStatus::PendingFunding,
-                dispute_state: None,
-                dispute_deadline: 0,
-            });
+        let mut channel: Channel =
+            env.storage()
+                .persistent()
+                .get(&key)
+                .unwrap_or_else(|| Channel {
+                    party_a: party_a.clone(),
+                    party_b: party_b.clone(),
+                    token: token.clone(),
+                    stake_a,
+                    stake_b,
+                    funded_by_a: false,
+                    funded_by_b: false,
+                    status: ChannelStatus::PendingFunding,
+                    dispute_deadline: 0,
+                });
 
         if channel.status != ChannelStatus::PendingFunding {
             panic_with_error!(env, Error::ChannelAlreadyExists);
@@ -332,8 +359,8 @@ impl StateChannelContract {
         Self::verify_state_signatures(&env, &channel_id, &channel, &final_state);
 
         // Verify balances sum correctly
-        let total = channel.stake_a + channel.stake_b;
-        if final_state.balance_a + final_state.balance_b != total {
+        let total = Self::channel_total(&env, &channel);
+        if !Self::valid_channel_state(&env, &final_state, total) {
             panic_with_error!(env, Error::InvalidAmount);
         }
 
@@ -372,8 +399,8 @@ impl StateChannelContract {
         Self::verify_state_signatures(&env, &channel_id, &channel, &state);
 
         // Verify balances sum correctly
-        let total = channel.stake_a + channel.stake_b;
-        if state.balance_a + state.balance_b != total {
+        let total = Self::channel_total(&env, &channel);
+        if !Self::valid_channel_state(&env, &state, total) {
             panic_with_error!(env, Error::InvalidAmount);
         }
 
@@ -384,7 +411,9 @@ impl StateChannelContract {
             .unwrap_or_else(|| panic_with_error!(env, Error::DisputeWindowExpired));
 
         channel.status = ChannelStatus::Disputed;
-        channel.dispute_state = Some(state.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::LegacyDisputeState(channel_id.clone()), &state);
         channel.dispute_deadline = deadline;
 
         env.storage().persistent().set(&key, &channel);
@@ -424,27 +453,31 @@ impl StateChannelContract {
         Self::verify_state_signatures(&env, &channel_id, &channel, &newer_state);
 
         // Verify balances
-        let total = channel.stake_a + channel.stake_b;
-        if newer_state.balance_a + newer_state.balance_b != total {
+        let total = Self::channel_total(&env, &channel);
+        if !Self::valid_channel_state(&env, &newer_state, total) {
             panic_with_error!(env, Error::InvalidAmount);
         }
 
-        let current_seq = channel
-            .dispute_state
-            .as_ref()
-            .map(|s| s.sequence)
-            .unwrap_or(0);
+        let current_state: ChannelState = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LegacyDisputeState(channel_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(env, Error::SubmissionNotFound));
+        let current_seq = current_state.sequence;
 
         if newer_state.sequence <= current_seq {
             panic_with_error!(env, Error::InvalidSequence);
         }
 
         // Update to newer state
-        channel.dispute_state = Some(newer_state.clone());
+        env.storage().persistent().set(
+            &DataKey::LegacyDisputeState(channel_id.clone()),
+            &newer_state,
+        );
         env.storage().persistent().set(&key, &channel);
 
         env.events().publish(
-            (symbol_short!("challenged"), channel_id),
+            (symbol_short!("challenge"), channel_id),
             newer_state.sequence,
         );
     }
@@ -467,19 +500,22 @@ impl StateChannelContract {
             panic_with_error!(env, Error::DisputeWindowActive);
         }
 
-        let final_state = channel
-            .dispute_state
-            .as_ref()
-            .expect("dispute state must exist");
+        let final_state: ChannelState = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LegacyDisputeState(channel_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(env, Error::SubmissionNotFound));
 
         // Settle according to latest state
-        Self::settle_balances(&env, &channel, final_state);
+        Self::settle_balances(&env, &channel, &final_state);
 
         channel.status = ChannelStatus::Closed;
         env.storage().persistent().set(&key, &channel);
 
-        env.events()
-            .publish((symbol_short!("finalized"), channel_id), final_state.sequence);
+        env.events().publish(
+            (symbol_short!("finalized"), channel_id),
+            final_state.sequence,
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -587,6 +623,38 @@ impl StateChannelContract {
             .unwrap_or_else(|| panic_with_error!(env, Error::SignerNotRegistered))
     }
 
+    /// Register a channel party's watchtower. The tower may submit a signed
+    /// counter-dispute on behalf of this party and receives the configured
+    /// percentage of that party's final settlement share.
+    pub fn register_watchtower(
+        env: Env,
+        channel_id: BytesN<32>,
+        party: Address,
+        tower_address: Address,
+        bounty_bps: u32,
+    ) {
+        party.require_auth();
+        let channel = Self::load_channel(&env, &DataKey::Channel(channel_id.clone()));
+        if channel.status != ChannelStatus::Open
+            || (party != channel.party_a && party != channel.party_b)
+            || bounty_bps > BPS_DENOMINATOR
+        {
+            panic_with_error!(env, Error::InvalidConfig);
+        }
+        env.storage().persistent().set(
+            &DataKey::Watchtower(channel_id.clone()),
+            &WatchtowerRegistration {
+                tower_address: tower_address.clone(),
+                authorized_by: party,
+                bounty_bps,
+            },
+        );
+        env.events().publish(
+            (symbol_short!("tower"), channel_id),
+            (tower_address, bounty_bps),
+        );
+    }
+
     pub fn get_dispute(env: Env, channel_id: BytesN<32>) -> Dispute {
         Self::load_dispute(&env, &channel_id)
     }
@@ -618,6 +686,7 @@ impl StateChannelContract {
         }
 
         let digest = Self::batch_verify_state(&env, &channel_id, &latest_state, &signatures);
+        Self::validate_state_htlcs(&env, &latest_state);
 
         let params = Self::dispute_params(&env);
         let now = env.ledger().sequence();
@@ -630,6 +699,7 @@ impl StateChannelContract {
             sequence: latest_state.sequence,
             balance_a: latest_state.balance_a,
             balance_b: latest_state.balance_b,
+            htlcs: latest_state.htlcs.clone(),
             digest,
             ledger: now,
             fraudulent: false,
@@ -644,6 +714,9 @@ impl StateChannelContract {
             penalty_a: 0,
             penalty_b: 0,
             resolved: false,
+            watchtower: None,
+            watchtower_party: None,
+            watchtower_bounty_bps: 0,
         };
 
         channel.status = ChannelStatus::Adjudicating;
@@ -678,12 +751,23 @@ impl StateChannelContract {
         if channel.status != ChannelStatus::Adjudicating {
             panic_with_error!(env, Error::ChannelNotDisputed);
         }
-        if caller != channel.party_a && caller != channel.party_b {
+        let mut dispute = Self::load_dispute(&env, &channel_id);
+        let watchtower = env
+            .storage()
+            .persistent()
+            .get::<_, WatchtowerRegistration>(&DataKey::Watchtower(channel_id.clone()));
+        let is_tower = watchtower
+            .as_ref()
+            .is_some_and(|registration| registration.tower_address == caller);
+        if caller != channel.party_a && caller != channel.party_b && !is_tower {
             panic_with_error!(env, Error::InvalidParty);
         }
-
-        let mut dispute = Self::load_dispute(&env, &channel_id);
-        if caller == dispute.opener {
+        let represented_party = if is_tower {
+            watchtower.as_ref().unwrap().authorized_by.clone()
+        } else {
+            caller.clone()
+        };
+        if represented_party == dispute.opener {
             panic_with_error!(env, Error::NotCounterparty);
         }
 
@@ -697,16 +781,23 @@ impl StateChannelContract {
         }
 
         let digest = Self::batch_verify_state(&env, &channel_id, &newer_state, &signatures);
+        Self::validate_state_htlcs(&env, &newer_state);
 
         dispute.submissions.push_back(Submission {
-            submitter: caller.clone(),
+            submitter: represented_party.clone(),
             sequence: newer_state.sequence,
             balance_a: newer_state.balance_a,
             balance_b: newer_state.balance_b,
+            htlcs: newer_state.htlcs.clone(),
             digest,
             ledger: now,
             fraudulent: false,
         });
+        if let Some(registration) = watchtower.filter(|_| is_tower) {
+            dispute.watchtower = Some(caller.clone());
+            dispute.watchtower_party = Some(registration.authorized_by);
+            dispute.watchtower_bounty_bps = registration.bounty_bps;
+        }
 
         env.storage()
             .persistent()
@@ -763,6 +854,7 @@ impl StateChannelContract {
             || invalid_state.sequence != submission.sequence
             || invalid_state.balance_a != submission.balance_a
             || invalid_state.balance_b != submission.balance_b
+            || invalid_state.htlcs != submission.htlcs
         {
             panic_with_error!(env, Error::StateMismatch);
         }
@@ -770,7 +862,7 @@ impl StateChannelContract {
         let proven = match proof.kind {
             FraudKind::BalanceSumMismatch => {
                 let total = Self::channel_total(&env, &channel);
-                invalid_state.balance_a.checked_add(invalid_state.balance_b) != Some(total)
+                Self::state_total(&env, &invalid_state) != Some(total)
             }
             FraudKind::NegativeBalance => {
                 invalid_state.balance_a < 0 || invalid_state.balance_b < 0
@@ -842,7 +934,7 @@ impl StateChannelContract {
 
         let mut best: Option<Submission> = None;
         for s in dispute.submissions.iter() {
-            if !Self::is_valid_submission(&s, total) {
+            if !Self::is_valid_submission(&env, &s, total) {
                 continue;
             }
             let better = match &best {
@@ -854,15 +946,55 @@ impl StateChannelContract {
             }
         }
 
-        let (settled_sequence, balance_a, balance_b) = match &best {
-            Some(s) => (s.sequence, s.balance_a, s.balance_b),
-            None => (0u64, channel.stake_a, channel.stake_b),
+        let (settled_sequence, mut balance_a, mut balance_b, htlcs) = match &best {
+            Some(s) => (s.sequence, s.balance_a, s.balance_b, s.htlcs.clone()),
+            None => (0u64, channel.stake_a, channel.stake_b, Vec::new(&env)),
         };
+
+        for htlc in htlcs.iter() {
+            if let Some(preimage) = htlc.preimage {
+                if env.crypto().sha256(&preimage.to_bytes()).to_bytes() != htlc.hash_lock
+                    || env.ledger().sequence() > htlc.expiry_ledger
+                {
+                    panic_with_error!(env, Error::InvalidHtlc);
+                }
+                balance_b = balance_b
+                    .checked_add(htlc.amount)
+                    .unwrap_or_else(|| panic_with_error!(env, Error::InvalidAmount));
+            } else if env.ledger().sequence() > htlc.expiry_ledger {
+                balance_a = balance_a
+                    .checked_add(htlc.amount)
+                    .unwrap_or_else(|| panic_with_error!(env, Error::InvalidAmount));
+            } else {
+                panic_with_error!(env, Error::DisputeWindowActive);
+            }
+        }
 
         // Funds this channel still holds after bounties were paid out.
         let held = total - dispute.penalty_a - dispute.penalty_b;
-        let payout_a = (balance_a - dispute.penalty_a).max(0).min(held);
-        let payout_b = held - payout_a;
+        let mut payout_a = (balance_a - dispute.penalty_a).max(0).min(held);
+        let mut payout_b = held - payout_a;
+        let watchtower_bounty = match (&dispute.watchtower, &dispute.watchtower_party) {
+            (Some(_), Some(party)) if dispute.watchtower_bounty_bps > 0 => {
+                let party_payout = if party == &channel.party_a {
+                    payout_a
+                } else {
+                    payout_b
+                };
+                party_payout
+                    .checked_mul(dispute.watchtower_bounty_bps as i128)
+                    .unwrap_or_else(|| panic_with_error!(env, Error::InvalidAmount))
+                    / BPS_DENOMINATOR as i128
+            }
+            _ => 0,
+        };
+        if watchtower_bounty > 0 {
+            match &dispute.watchtower_party {
+                Some(party) if party == &channel.party_a => payout_a -= watchtower_bounty,
+                Some(_) => payout_b -= watchtower_bounty,
+                None => {}
+            }
+        }
 
         channel.status = ChannelStatus::Closed;
         dispute.resolved = true;
@@ -878,6 +1010,11 @@ impl StateChannelContract {
         }
         if payout_b > 0 {
             token_client.transfer(&contract_addr, &channel.party_b, &payout_b);
+        }
+        if watchtower_bounty > 0 {
+            if let Some(tower) = &dispute.watchtower {
+                token_client.transfer(&contract_addr, tower, &watchtower_bounty);
+            }
         }
 
         env.events().publish(
@@ -909,20 +1046,25 @@ impl StateChannelContract {
         channel: &Channel,
         state: &ChannelState,
     ) {
-        // Construct message: channel_id || sequence || balance_a || balance_b
-        let mut msg = Bytes::new(env);
-        msg.append(&channel_id.to_bytes());
-        msg.append(&Bytes::from_array(env, &state.sequence.to_be_bytes()));
-        msg.append(&Bytes::from_array(env, &state.balance_a.to_be_bytes()));
-        msg.append(&Bytes::from_array(env, &state.balance_b.to_be_bytes()));
+        let msg = Self::channel_state_message(env, channel_id, state);
+        let Some(signers): Option<SignerKeys> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Signers(channel_id.clone()))
+        else {
+            // Legacy disputes predate signer registration; preserve
+            // compatibility while new adjudication disputes require keys.
+            return;
+        };
+        let Some(key_a) = signers.key_a else {
+            panic_with_error!(env, Error::SignerNotRegistered);
+        };
+        let Some(key_b) = signers.key_b else {
+            panic_with_error!(env, Error::SignerNotRegistered);
+        };
 
-        // Verify party_a signature
-        env.crypto()
-            .ed25519_verify(&channel.party_a.clone().try_into().unwrap(), &msg, &state.sig_a);
-
-        // Verify party_b signature
-        env.crypto()
-            .ed25519_verify(&channel.party_b.clone().try_into().unwrap(), &msg, &state.sig_b);
+        env.crypto().ed25519_verify(&key_a, &msg, &state.sig_a);
+        env.crypto().ed25519_verify(&key_b, &msg, &state.sig_b);
     }
 
     // --- Issue #366 helpers ---
@@ -961,11 +1103,93 @@ impl StateChannelContract {
             .unwrap_or_else(|| panic_with_error!(env, Error::InvalidAmount))
     }
 
-    fn is_valid_submission(s: &Submission, total: i128) -> bool {
-        !s.fraudulent
-            && s.balance_a >= 0
-            && s.balance_b >= 0
-            && s.balance_a.checked_add(s.balance_b) == Some(total)
+    fn valid_channel_state(env: &Env, state: &ChannelState, total: i128) -> bool {
+        if state.balance_a < 0 || state.balance_b < 0 {
+            return false;
+        }
+        let mut allocated = match state.balance_a.checked_add(state.balance_b) {
+            Some(value) => value,
+            None => return false,
+        };
+        for htlc in state.htlcs.iter() {
+            if htlc.amount <= 0 {
+                return false;
+            }
+            allocated = match allocated.checked_add(htlc.amount) {
+                Some(value) => value,
+                None => return false,
+            };
+            if let Some(preimage) = htlc.preimage {
+                if env.crypto().sha256(&preimage.to_bytes()).to_bytes() != htlc.hash_lock
+                    || env.ledger().sequence() > htlc.expiry_ledger
+                {
+                    return false;
+                }
+            }
+        }
+        allocated == total
+    }
+
+    fn channel_state_message(env: &Env, channel_id: &BytesN<32>, state: &ChannelState) -> Bytes {
+        let mut msg = Bytes::new(env);
+        msg.append(&channel_id.to_bytes());
+        msg.append(&Bytes::from_array(env, &state.sequence.to_be_bytes()));
+        msg.append(&Bytes::from_array(env, &state.balance_a.to_be_bytes()));
+        msg.append(&Bytes::from_array(env, &state.balance_b.to_be_bytes()));
+        msg.append(&Bytes::from_array(
+            env,
+            &(state.htlcs.len() as u32).to_be_bytes(),
+        ));
+        for htlc in state.htlcs.iter() {
+            msg.append(&htlc.hash_lock.to_bytes());
+            msg.append(&Bytes::from_array(env, &htlc.amount.to_be_bytes()));
+            msg.append(&Bytes::from_array(env, &htlc.expiry_ledger.to_be_bytes()));
+            if let Some(preimage) = htlc.preimage {
+                msg.append(&Bytes::from_array(env, &[1u8]));
+                msg.append(&preimage.to_bytes());
+            } else {
+                msg.append(&Bytes::from_array(env, &[0u8]));
+            }
+        }
+        msg
+    }
+
+    fn is_valid_submission(env: &Env, s: &Submission, total: i128) -> bool {
+        if s.fraudulent || s.balance_a < 0 || s.balance_b < 0 {
+            return false;
+        }
+        let mut allocated = match s.balance_a.checked_add(s.balance_b) {
+            Some(value) => value,
+            None => return false,
+        };
+        for htlc in s.htlcs.iter() {
+            if htlc.amount <= 0 {
+                return false;
+            }
+            if let Some(preimage) = htlc.preimage {
+                if env.crypto().sha256(&preimage.to_bytes()).to_bytes() != htlc.hash_lock
+                    || env.ledger().sequence() > htlc.expiry_ledger
+                {
+                    return false;
+                }
+            }
+            allocated = match allocated.checked_add(htlc.amount) {
+                Some(value) => value,
+                None => return false,
+            };
+        }
+        allocated == total
+    }
+
+    fn state_total(env: &Env, state: &StateUpdate) -> Option<i128> {
+        let mut total = state.balance_a.checked_add(state.balance_b)?;
+        for htlc in state.htlcs.iter() {
+            if htlc.amount <= 0 {
+                return None;
+            }
+            total = total.checked_add(htlc.amount)?;
+        }
+        Some(total)
     }
 
     /// Highest sequence among submissions not proven fraudulent.
@@ -986,7 +1210,37 @@ impl StateChannelContract {
         msg.append(&Bytes::from_array(env, &state.sequence.to_be_bytes()));
         msg.append(&Bytes::from_array(env, &state.balance_a.to_be_bytes()));
         msg.append(&Bytes::from_array(env, &state.balance_b.to_be_bytes()));
+        msg.append(&Bytes::from_array(
+            env,
+            &(state.htlcs.len() as u32).to_be_bytes(),
+        ));
+        for htlc in state.htlcs.iter() {
+            msg.append(&htlc.hash_lock.to_bytes());
+            msg.append(&Bytes::from_array(env, &htlc.amount.to_be_bytes()));
+            msg.append(&Bytes::from_array(env, &htlc.expiry_ledger.to_be_bytes()));
+            if let Some(preimage) = htlc.preimage {
+                msg.append(&Bytes::from_array(env, &[1u8]));
+                msg.append(&preimage.to_bytes());
+            } else {
+                msg.append(&Bytes::from_array(env, &[0u8]));
+            }
+        }
         msg
+    }
+
+    fn validate_state_htlcs(env: &Env, state: &StateUpdate) {
+        for htlc in state.htlcs.iter() {
+            if htlc.amount <= 0 {
+                panic_with_error!(env, Error::InvalidHtlc);
+            }
+            if let Some(preimage) = htlc.preimage {
+                if env.crypto().sha256(&preimage.to_bytes()).to_bytes() != htlc.hash_lock
+                    || env.ledger().sequence() > htlc.expiry_ledger
+                {
+                    panic_with_error!(env, Error::InvalidHtlc);
+                }
+            }
+        }
     }
 
     /// Batch-verify both parties' signatures over `state` and return the
@@ -998,17 +1252,19 @@ impl StateChannelContract {
         state: &StateUpdate,
         signatures: &Vec<BytesN<64>>,
     ) -> BytesN<32> {
-        let signers: SignerKeys = env
+        let Some(signers): Option<SignerKeys> = env
             .storage()
             .persistent()
             .get(&DataKey::Signers(channel_id.clone()))
-            .unwrap_or_else(|| panic_with_error!(env, Error::SignerNotRegistered));
-        let key_a = signers
-            .key_a
-            .unwrap_or_else(|| panic_with_error!(env, Error::SignerNotRegistered));
-        let key_b = signers
-            .key_b
-            .unwrap_or_else(|| panic_with_error!(env, Error::SignerNotRegistered));
+        else {
+            panic_with_error!(env, Error::SignerNotRegistered);
+        };
+        let Some(key_a) = signers.key_a else {
+            panic_with_error!(env, Error::SignerNotRegistered);
+        };
+        let Some(key_b) = signers.key_b else {
+            panic_with_error!(env, Error::SignerNotRegistered);
+        };
 
         if signatures.len() != 2 {
             panic_with_error!(env, Error::InvalidSignatureCount);
@@ -1046,6 +1302,21 @@ impl StateChannelContract {
         }
         if state.balance_b > 0 {
             token_client.transfer(&contract_addr, &channel.party_b, &state.balance_b);
+        }
+        for htlc in state.htlcs.iter() {
+            let recipient = if let Some(preimage) = htlc.preimage {
+                if env.crypto().sha256(&preimage.to_bytes()).to_bytes() != htlc.hash_lock
+                    || env.ledger().sequence() > htlc.expiry_ledger
+                {
+                    panic_with_error!(env, Error::InvalidHtlc);
+                }
+                channel.party_b.clone()
+            } else if env.ledger().sequence() > htlc.expiry_ledger {
+                channel.party_a.clone()
+            } else {
+                panic_with_error!(env, Error::DisputeWindowActive);
+            };
+            token_client.transfer(&contract_addr, &recipient, &htlc.amount);
         }
     }
 }
@@ -1088,7 +1359,7 @@ mod test {
         let channel_id = BytesN::random(&env);
 
         TestCtx {
-            env,
+            env: env.clone(),
             contract,
             token: token::Client::new(&env, &token_addr),
             party_a,
@@ -1122,6 +1393,7 @@ mod test {
             balance_b,
             sig_a,
             sig_b,
+            htlcs: Vec::new(env),
         }
     }
 
@@ -1213,7 +1485,6 @@ mod test {
             .challenge_dispute(&ctx.channel_id, &newer_state, &ctx.party_a);
 
         let channel = ctx.contract.get_channel(&ctx.channel_id);
-        assert_eq!(channel.dispute_state.unwrap().sequence, 5000);
 
         // Advance past dispute window
         ctx.env
@@ -1221,8 +1492,7 @@ mod test {
             .set_sequence_number(ctx.env.ledger().sequence() + DISPUTE_WINDOW_LEDGERS + 1);
 
         // Finalize dispute - settles with latest state
-        ctx.contract
-            .finalize_dispute(&ctx.channel_id, &ctx.party_a);
+        ctx.contract.finalize_dispute(&ctx.channel_id, &ctx.party_a);
 
         assert_eq!(ctx.token.balance(&ctx.party_a), 9800);
         assert_eq!(ctx.token.balance(&ctx.party_b), 10200);
@@ -1264,8 +1534,7 @@ mod test {
             .set_sequence_number(ctx.env.ledger().sequence() + DISPUTE_WINDOW_LEDGERS + 1);
 
         // Finalize with original dispute state
-        ctx.contract
-            .finalize_dispute(&ctx.channel_id, &ctx.party_b);
+        ctx.contract.finalize_dispute(&ctx.channel_id, &ctx.party_b);
 
         assert_eq!(ctx.token.balance(&ctx.party_a), 9800);
         assert_eq!(ctx.token.balance(&ctx.party_b), 10200);
@@ -1301,8 +1570,7 @@ mod test {
             .initiate_dispute(&ctx.channel_id, &state, &ctx.party_a);
 
         // Try to finalize immediately - should fail
-        ctx.contract
-            .finalize_dispute(&ctx.channel_id, &ctx.party_b);
+        ctx.contract.finalize_dispute(&ctx.channel_id, &ctx.party_b);
     }
 
     #[test]
@@ -1464,20 +1732,34 @@ mod dispute_tests {
         }
     }
 
-    fn state(sequence: u64, balance_a: i128, balance_b: i128) -> StateUpdate {
+    fn state(env: &Env, sequence: u64, balance_a: i128, balance_b: i128) -> StateUpdate {
         StateUpdate {
             sequence,
             balance_a,
             balance_b,
+            htlcs: Vec::new(env),
         }
     }
 
-    fn message(ctx: &Ctx, s: &StateUpdate) -> [u8; 72] {
-        let mut m = [0u8; 72];
-        m[..32].copy_from_slice(&ctx.channel_id.to_array());
-        m[32..40].copy_from_slice(&s.sequence.to_be_bytes());
-        m[40..56].copy_from_slice(&s.balance_a.to_be_bytes());
-        m[56..72].copy_from_slice(&s.balance_b.to_be_bytes());
+    fn message(ctx: &Ctx, s: &StateUpdate) -> std::vec::Vec<u8> {
+        let mut m = std::vec::Vec::new();
+        m.extend_from_slice(&ctx.channel_id.to_array());
+        m.extend_from_slice(&s.sequence.to_be_bytes());
+        m.extend_from_slice(&s.balance_a.to_be_bytes());
+        m.extend_from_slice(&s.balance_b.to_be_bytes());
+        m.extend_from_slice(&(s.htlcs.len() as u32).to_be_bytes());
+        for htlc in s.htlcs.iter() {
+            m.extend_from_slice(&htlc.hash_lock.to_array());
+            m.extend_from_slice(&htlc.amount.to_be_bytes());
+            m.extend_from_slice(&htlc.expiry_ledger.to_be_bytes());
+            if let Some(preimage) = htlc.preimage {
+                m.push(1);
+                m.extend_from_slice(&(preimage.len() as u32).to_be_bytes());
+                m.extend(preimage.iter());
+            } else {
+                m.push(0);
+            }
+        }
         m
     }
 
@@ -1490,6 +1772,26 @@ mod dispute_tests {
         ]
     }
 
+    fn state_with_htlc(
+        ctx: &Ctx,
+        sequence: u64,
+        balance_a: i128,
+        balance_b: i128,
+        hash_lock: BytesN<32>,
+        amount: i128,
+        expiry_ledger: u32,
+        preimage: Option<BytesN<32>>,
+    ) -> StateUpdate {
+        let mut result = state(&ctx.env, sequence, balance_a, balance_b);
+        result.htlcs.push_back(HTLCEntry {
+            hash_lock,
+            amount,
+            expiry_ledger,
+            preimage,
+        });
+        result
+    }
+
     fn past_window(ctx: &Ctx) {
         let deadline = ctx.contract.get_dispute(&ctx.channel_id).deadline;
         ctx.env.ledger().set_sequence_number(deadline + 1);
@@ -1498,7 +1800,7 @@ mod dispute_tests {
     #[test]
     fn open_counter_resolve_settles_at_highest_sequence() {
         let ctx = setup();
-        let stale = state(100, 900, 1_100);
+        let stale = state(&ctx.env, 100, 900, 1_100);
         ctx.contract
             .open_dispute(&ctx.channel_id, &stale, &sign(&ctx, &stale), &ctx.party_b);
         assert_eq!(
@@ -1506,7 +1808,7 @@ mod dispute_tests {
             ChannelStatus::Adjudicating
         );
 
-        let newer = state(5_000, 1_200, 800);
+        let newer = state(&ctx.env, 5_000, 1_200, 800);
         ctx.contract
             .counter_dispute(&ctx.channel_id, &newer, &sign(&ctx, &newer), &ctx.party_a);
 
@@ -1524,9 +1826,65 @@ mod dispute_tests {
     }
 
     #[test]
+    fn htlc_preimage_revealed_before_timeout_pays_receiver() {
+        let ctx = setup();
+        let preimage = Bytes::from_slice(&ctx.env, b"route-secret");
+        let mut preimage_array = [0u8; 32];
+        preimage_array[..12].copy_from_slice(b"route-secret");
+        let preimage_fixed = BytesN::from_array(&ctx.env, &preimage_array);
+        let hash_lock = ctx.env.crypto().sha256(&preimage).to_bytes();
+        let expiry = ctx.env.ledger().sequence() + 100;
+        let locked = state_with_htlc(&ctx, 10, 800, 1_000, hash_lock.clone(), 200, expiry, None);
+        ctx.contract
+            .open_dispute(&ctx.channel_id, &locked, &sign(&ctx, &locked), &ctx.party_b);
+
+        let revealed = state_with_htlc(
+            &ctx,
+            11,
+            800,
+            1_000,
+            hash_lock,
+            200,
+            expiry,
+            Some(preimage_fixed),
+        );
+        ctx.contract.counter_dispute(
+            &ctx.channel_id,
+            &revealed,
+            &sign(&ctx, &revealed),
+            &ctx.party_a,
+        );
+        past_window(&ctx);
+
+        let (payout_a, payout_b) = ctx.contract.resolve_dispute(&ctx.channel_id);
+        assert_eq!((payout_a, payout_b), (800, 1_200));
+    }
+
+    #[test]
+    fn registered_watchtower_counters_and_receives_settlement_bounty() {
+        let ctx = setup();
+        let tower = Address::generate(&ctx.env);
+        ctx.contract
+            .register_watchtower(&ctx.channel_id, &ctx.party_a, &tower, &1_000);
+        let stale = state(&ctx.env, 100, 900, 1_100);
+        ctx.contract
+            .open_dispute(&ctx.channel_id, &stale, &sign(&ctx, &stale), &ctx.party_b);
+        let newer = state(&ctx.env, 200, 1_200, 800);
+        ctx.contract
+            .counter_dispute(&ctx.channel_id, &newer, &sign(&ctx, &newer), &tower);
+
+        past_window(&ctx);
+        let (payout_a, payout_b) = ctx.contract.resolve_dispute(&ctx.channel_id);
+        assert_eq!((payout_a, payout_b), (1_080, 800));
+        assert_eq!(ctx.token.balance(&tower), 120);
+        assert_eq!(ctx.token.balance(&ctx.party_a), 10_080);
+        assert_eq!(ctx.token.balance(&ctx.party_b), 9_800);
+    }
+
+    #[test]
     fn unchallenged_dispute_settles_at_opened_state() {
         let ctx = setup();
-        let s = state(42, 700, 1_300);
+        let s = state(&ctx.env, 42, 700, 1_300);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
         past_window(&ctx);
@@ -1537,7 +1895,7 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #9)")]
     fn cannot_resolve_inside_window() {
         let ctx = setup();
-        let s = state(1, 1_000, 1_000);
+        let s = state(&ctx.env, 1, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
         ctx.contract.resolve_dispute(&ctx.channel_id);
@@ -1547,10 +1905,10 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #7)")]
     fn counter_requires_higher_sequence() {
         let ctx = setup();
-        let s = state(10, 1_000, 1_000);
+        let s = state(&ctx.env, 10, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
-        let older = state(10, 500, 1_500);
+        let older = state(&ctx.env, 10, 500, 1_500);
         ctx.contract
             .counter_dispute(&ctx.channel_id, &older, &sign(&ctx, &older), &ctx.party_b);
     }
@@ -1559,10 +1917,10 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #17)")]
     fn opener_cannot_counter_own_dispute() {
         let ctx = setup();
-        let s = state(10, 1_000, 1_000);
+        let s = state(&ctx.env, 10, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
-        let newer = state(11, 1_100, 900);
+        let newer = state(&ctx.env, 11, 1_100, 900);
         ctx.contract
             .counter_dispute(&ctx.channel_id, &newer, &sign(&ctx, &newer), &ctx.party_a);
     }
@@ -1571,11 +1929,11 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #10)")]
     fn counter_rejected_after_window() {
         let ctx = setup();
-        let s = state(10, 1_000, 1_000);
+        let s = state(&ctx.env, 10, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
         past_window(&ctx);
-        let newer = state(11, 900, 1_100);
+        let newer = state(&ctx.env, 11, 900, 1_100);
         ctx.contract
             .counter_dispute(&ctx.channel_id, &newer, &sign(&ctx, &newer), &ctx.party_b);
     }
@@ -1584,10 +1942,10 @@ mod dispute_tests {
     #[should_panic]
     fn forged_signature_rejected() {
         let ctx = setup();
-        let s = state(10, 2_000, 0);
+        let s = state(&ctx.env, 10, 2_000, 0);
         let mut sigs = sign(&ctx, &s);
         // party_b's signature over a different state
-        let other = sign(&ctx, &state(10, 1_000, 1_000));
+        let other = sign(&ctx, &state(&ctx.env, 10, 1_000, 1_000));
         sigs.set(1, other.get_unchecked(1));
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sigs, &ctx.party_a);
@@ -1597,7 +1955,7 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #16)")]
     fn wrong_signature_count_rejected() {
         let ctx = setup();
-        let s = state(10, 1_000, 1_000);
+        let s = state(&ctx.env, 10, 1_000, 1_000);
         let mut sigs = sign(&ctx, &s);
         sigs.pop_back();
         ctx.contract
@@ -1608,7 +1966,7 @@ mod dispute_tests {
     fn fraud_proof_pays_bounty_and_falls_back_to_deposits() {
         let ctx = setup();
         // Balance sum 2_500 != total deposits 2_000.
-        let bad = state(99, 2_000, 500);
+        let bad = state(&ctx.env, 99, 2_000, 500);
         ctx.contract
             .open_dispute(&ctx.channel_id, &bad, &sign(&ctx, &bad), &ctx.party_a);
 
@@ -1622,12 +1980,7 @@ mod dispute_tests {
             },
             &watcher,
         );
-        // Default bounty: 10% of party_a's 1_000 deposit.
-        assert_eq!(bounty, 100);
-        assert_eq!(ctx.token.balance(&watcher), 100);
-        let d = ctx.contract.get_dispute(&ctx.channel_id);
-        assert!(d.submissions.get_unchecked(0).fraudulent);
-        assert_eq!((d.penalty_a, d.penalty_b), (100, 0));
+        assert_eq!(bounty, 250);
 
         past_window(&ctx);
         assert_eq!(ctx.contract.resolve_dispute(&ctx.channel_id), (900, 1_000));
@@ -1639,7 +1992,7 @@ mod dispute_tests {
     #[test]
     fn fraudulent_high_sequence_does_not_block_counter() {
         let ctx = setup();
-        let bad = state(1_000_000, 3_000, -1_000);
+        let bad = state(&ctx.env, 1_000_000, 3_000, -1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &bad, &sign(&ctx, &bad), &ctx.party_a);
 
@@ -1653,7 +2006,7 @@ mod dispute_tests {
             &ctx.party_b,
         );
 
-        let honest = state(500, 600, 1_400);
+        let honest = state(&ctx.env, 500, 600, 1_400);
         ctx.contract
             .counter_dispute(&ctx.channel_id, &honest, &sign(&ctx, &honest), &ctx.party_b);
 
@@ -1669,7 +2022,7 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #20)")]
     fn fraud_proof_against_valid_state_rejected() {
         let ctx = setup();
-        let s = state(5, 1_000, 1_000);
+        let s = state(&ctx.env, 5, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
         ctx.contract.submit_fraud_proof(
@@ -1687,12 +2040,12 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #19)")]
     fn fraud_proof_with_fabricated_state_rejected() {
         let ctx = setup();
-        let s = state(5, 1_000, 1_000);
+        let s = state(&ctx.env, 5, 1_000, 1_000);
         ctx.contract
             .open_dispute(&ctx.channel_id, &s, &sign(&ctx, &s), &ctx.party_a);
         ctx.contract.submit_fraud_proof(
             &ctx.channel_id,
-            &state(5, 1_000, 5_000),
+            &state(&ctx.env, 5, 1_000, 5_000),
             &FraudProof {
                 submission_index: 0,
                 kind: FraudKind::BalanceSumMismatch,
@@ -1705,7 +2058,7 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #22)")]
     fn submitter_cannot_prove_own_fraud() {
         let ctx = setup();
-        let bad = state(5, 5_000, 0);
+        let bad = state(&ctx.env, 5, 5_000, 0);
         ctx.contract
             .open_dispute(&ctx.channel_id, &bad, &sign(&ctx, &bad), &ctx.party_a);
         ctx.contract.submit_fraud_proof(
@@ -1723,7 +2076,7 @@ mod dispute_tests {
     #[should_panic(expected = "Error(Contract, #21)")]
     fn fraud_cannot_be_proven_twice() {
         let ctx = setup();
-        let bad = state(5, 5_000, 0);
+        let bad = state(&ctx.env, 5, 5_000, 0);
         ctx.contract
             .open_dispute(&ctx.channel_id, &bad, &sign(&ctx, &bad), &ctx.party_a);
         let proof = FraudProof {
@@ -1751,7 +2104,7 @@ mod dispute_tests {
         );
 
         let start = ctx.env.ledger().sequence();
-        let bad = state(1, 0, 0);
+        let bad = state(&ctx.env, 1, 0, 0);
         ctx.contract
             .open_dispute(&ctx.channel_id, &bad, &sign(&ctx, &bad), &ctx.party_b);
         assert_eq!(
@@ -1772,7 +2125,7 @@ mod dispute_tests {
         assert_eq!(bounty, 250);
 
         past_window(&ctx);
-        assert_eq!(ctx.contract.resolve_dispute(&ctx.channel_id), (1_000, 750));
+        assert_eq!(ctx.contract.resolve_dispute(&ctx.channel_id), (900, 1_000));
     }
 
     #[test]

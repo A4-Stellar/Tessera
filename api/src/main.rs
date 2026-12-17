@@ -196,17 +196,14 @@ async fn main() {
         Ok(Some(router)) => {
             let router = Arc::new(router);
             router.spawn_health_monitor(shutdown_rx.clone());
-            if let Err(error) =
-                sqlx::raw_sql(include_str!("db/migrations/0004_tenant_rate_limits.sql"))
-                    .execute(router.primary())
-                    .await
+            state.search_db = Some(Arc::clone(&router));
+            if let Err(error) = sqlx::raw_sql(include_str!("db/migrations/0005_asset_search.sql"))
+                .execute(router.primary())
+                .await
             {
-                tracing::error!(%error, "tenant rate-limit schema initialization failed");
+                tracing::error!(%error, "asset search schema initialization failed");
                 std::process::exit(1);
             }
-            // Versioned Avro schemas for Soroban contract events. The same
-            // table is served by the orchestrator's Kafka Schema Registry
-            // adapter (infrastructure/orchestrator/).
             if let Err(error) = sqlx::raw_sql(include_str!(
                 "db/migrations/0005_contract_event_schemas.sql"
             ))

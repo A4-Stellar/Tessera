@@ -245,6 +245,8 @@ pub struct AppState {
     pub velocity: Arc<crate::analytics::velocity::VelocityTracker>,
     /// Quarantine for unparseable events; `None` without a database (issue #163).
     pub dlq: Option<Arc<dlq::DeadLetterQueue>>,
+    /// PostgreSQL router used by database-backed asset search.
+    pub search_db: Option<Arc<crate::db::DbRouter>>,
     /// Leader-election role; standalone nodes are always leader (issue #159).
     pub node_role: tokio::sync::watch::Receiver<NodeRole>,
     /// Append-only MMR of indexed-ledger checkpoints for light-client
@@ -279,6 +281,7 @@ impl AppState {
             stream_processor: Arc::new(stream_processor::StreamProcessor::new()),
             velocity: Arc::default(),
             dlq: None,
+            search_db: None,
             node_role: tokio::sync::watch::channel(NodeRole::Leader).1,
             mmr: Arc::default(),
             privacy: Arc::new(crate::analytics::differential_privacy::PrivacyEngine::disabled()),

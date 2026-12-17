@@ -18,6 +18,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // EventSubscription manages an active WebSocket connection listening for Tessera events.
@@ -255,6 +258,13 @@ func performWebSocketHandshake(ctx context.Context, conn net.Conn, u *url.URL, a
 
 	if authToken != "" {
 		req += "Authorization: Bearer " + authToken + "\r\n"
+	}
+	traceHeaders := make(http.Header)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(traceHeaders))
+	for name, values := range traceHeaders {
+		for _, value := range values {
+			req += name + ": " + value + "\r\n"
+		}
 	}
 	req += "\r\n"
 

@@ -19,6 +19,7 @@ type ClientConfig struct {
 	AuthToken      string
 	HTTPClient     *http.Client
 	CustomHeaders  map[string]string
+	ETagCache      bool
 }
 
 // DefaultClientConfig returns production-ready default client settings.
@@ -84,6 +85,15 @@ func WithAuthToken(token string) Option {
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *ClientConfig) {
 		c.HTTPClient = client
+	}
+}
+
+// WithETagCache enables a bounded, thread-safe ETag cache on the HTTP
+// transport. Cache keys include request headers, so authenticated and
+// tenant-scoped responses are not shared across identities.
+func WithETagCache() Option {
+	return func(c *ClientConfig) {
+		c.ETagCache = true
 	}
 }
 
