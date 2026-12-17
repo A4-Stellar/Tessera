@@ -976,6 +976,7 @@ impl Indexer {
             .collect();
         self.state.anomalies.observe_events(&fresh);
         self.state.velocity.observe(&fresh, chrono::Utc::now());
+        crate::graphql::subscriptions::publish_fresh_events(&fresh, &crate::graphql::subscriptions::global_bus());
         self.state
             .stream_processor
             .ingest_events(&events, &assets)

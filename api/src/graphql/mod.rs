@@ -1,7 +1,10 @@
 use async_graphql::{
     Context, EmptyMutation, Object, Schema, Subscription, FieldResult, Json,
 };
-use futures::{stream, Stream};
+use futures::Stream;
+use std::sync::Arc;
+
+pub mod subscriptions;
 use axum::{
     routing::get,
     Router,
@@ -160,12 +163,12 @@ pub struct SubscriptionRoot;
 
 #[Subscription]
 impl SubscriptionRoot {
-    async fn asset_transfers(&self, _ctx: &Context<'_>) -> impl Stream<Item = AssetTransfer> {
-        stream::empty() // Stub for real-time subscription
+    async fn asset_transfers(&self, ctx: &Context<'_>) -> async_graphql::Result<impl Stream<Item = AssetTransfer>> {
+        subscriptions::typed_subscription::<AssetTransfer>(ctx, subscriptions::TOPIC_TRANSFERS)
     }
 
-    async fn dividend_events(&self, _ctx: &Context<'_>) -> impl Stream<Item = DividendEvent> {
-        stream::empty() // Stub for real-time subscription
+    async fn dividend_events(&self, ctx: &Context<'_>) -> async_graphql::Result<impl Stream<Item = DividendEvent>> {
+        subscriptions::typed_subscription::<DividendEvent>(ctx, subscriptions::TOPIC_DIVIDENDS)
     }
 }
 
@@ -185,12 +188,22 @@ async fn graphiql() -> axum::response::Html<String> {
 }
 
 pub fn create_graphql_router() -> Router {
-    let schema =
-        complexity::apply_limits(Schema::build(QueryRoot, EmptyMutation, SubscriptionRoot))
-            .finish();
+    let bus = subscriptions::global_bus();
+    let quota = Arc::new(subscriptions::ConnectionQuota::default());
+    let verifier = subscriptions::hmac_verifier_from_env();
+    let schema = complexity::apply_limits(Schema::build(QueryRoot, EmptyMutation, SubscriptionRoot))
+        .data(bus)
+        .data(quota)
+        .finish();
+
+    // Each connection authenticates in connection_init; a bad or expired token refuses it.
+    let ws = GraphQLSubscription::new(schema.clone()).on_connection_init(move |payload: serde_json::Value| {
+        let verifier = verifier.clone();
+        async move { subscriptions::connection_data(verifier.as_ref(), &payload) }
+    });
 
     Router::new()
         .route("/graphql", get(graphiql).post(graphql_handler))
-        .route_service("/graphql/ws", GraphQLSubscription::new(schema.clone()))
+        .route_service("/graphql/ws", ws)
         .layer(axum::extract::Extension(schema))
 }

@@ -117,6 +117,43 @@ pub struct AnomalyAlert {
     pub baseline_mean: f64,
     pub baseline_std: f64,
     pub timestamp: u64,
+    /// Stable identifier used by the admin feedback endpoint: account, statistic and observation time.
+impl AnomalyAlert {
+    pub fn alert_id(&self) -> String {
+        format!("{}:{:?}:{}", self.account, self.metric, self.timestamp)
+    }
+}
+
+/// The three features that contributed most to this alert, ranked by z-score magnitude (#46).
+    pub attributions: Vec<Attribution>,
+}
+
+/// One feature's contribution to an alert: its z-score on the observation.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Attribution {
+    pub feature: String,
+    pub z_score: f64,
+}
+
+/// Maps each detector statistic to the feature name exposed in attributions. The volume statistic stands in for
+/// `concentration_delta` and the allowlist statistic for `jurisdiction_entropy`, since those are the detector's
+/// closest observable signals (documented in docs/analytics).
+fn feature_name(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Velocity => "velocity_zscore",
+        Metric::Volume => "concentration_delta",
+        Metric::AllowlistChanges => "jurisdiction_entropy",
+    }
+}
+
+fn top_attributions(scores: &[(Metric, f64)], count: usize) -> Vec<Attribution> {
+    let mut ranked: Vec<Attribution> = scores
+        .iter()
+        .map(|(m, z)| Attribution { feature: feature_name(*m).to_string(), z_score: *z })
+        .collect();
+    ranked.sort_by(|a, b| b.z_score.abs().partial_cmp(&a.z_score.abs()).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(count);
+    ranked
 }
 
 /// An active risk flag as exposed to maintainers.
@@ -160,6 +197,8 @@ pub struct AnomalyDetector {
     cfg: DetectorConfig,
     inner: Mutex<Inner>,
     tx: broadcast::Sender<AnomalyAlert>,
+    /// Transfer amounts over time, for PSI drift monitoring (issue #46).
+    drift: Mutex<crate::services::drift::DriftMonitor>,
 }
 
 impl Default for AnomalyDetector {
@@ -182,6 +221,7 @@ impl AnomalyDetector {
             cfg,
             inner: Mutex::new(Inner::default()),
             tx,
+            drift: Mutex::new(crate::services::drift::DriftMonitor::default()),
         }
     }
 
@@ -198,8 +238,16 @@ impl AnomalyDetector {
         self.tx.subscribe()
     }
 
+    /// Re-evaluates feature drift (PSI, 7-day vs 30-day) at `now`. Publishes the gauge and returns the report.
+    pub fn evaluate_drift(&self, now: u64) -> Option<crate::services::drift::DriftReport> {
+        self.drift.lock().unwrap_or_else(|e| e.into_inner()).evaluate(now)
+    }
+
     /// Record an observation and return any alerts it triggered.
     pub fn observe(&self, obs: &Observation) -> Vec<AnomalyAlert> {
+        if let ObservationKind::Transfer { amount } = obs.kind {
+            self.drift.lock().unwrap_or_else(|e| e.into_inner()).record(obs.timestamp, amount);
+        }
         let cfg = &self.cfg;
         if let ObservationKind::SuspiciousFlow {
             hop_count,
@@ -340,6 +388,7 @@ impl AnomalyDetector {
         ];
 
         let mut alerts = Vec::new();
+        let mut scores: Vec<(Metric, f64)> = Vec::new();
         for (metric, observed, base, is_volume) in candidates {
             let touched = matches!(
                 (metric, obs.kind),
@@ -359,6 +408,7 @@ impl AnomalyDetector {
                 cfg.count_std_floor
             };
             let z = (observed - mean) / std.max(floor);
+            scores.push((metric, z));
             if z > cfg.z_threshold {
                 alerts.push(AnomalyAlert {
                     account: obs.account.clone(),
@@ -368,8 +418,14 @@ impl AnomalyDetector {
                     baseline_mean: mean,
                     baseline_std: std,
                     timestamp: obs.timestamp,
+                    attributions: Vec::new(),
                 });
             }
+        }
+
+        // Attributions use every statistic scored on this observation, not only those up to the alert.
+        for a in alerts.iter_mut() {
+            a.attributions = top_attributions(&scores, 3);
         }
 
         for a in &alerts {

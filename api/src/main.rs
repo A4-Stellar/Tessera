@@ -291,10 +291,33 @@ async fn main() {
         }
     }
 
+    // Persistent services (issues #46, #47): the Postgres pool, and the NATS bridge that feeds subscriptions (#45).
+    services::db_handle::init_from_env();
+    if let Ok(nats_url) = std::env::var("RWA_NATS_URL") {
+        if !nats_url.trim().is_empty() {
+            let bus = graphql::subscriptions::global_bus();
+            tokio::spawn(async move {
+                if let Err(error) = graphql::subscriptions::start_nats(&nats_url, bus).await {
+                    tracing::error!(error = ?error, "NATS bridge stopped");
+                }
+            });
+        }
+    }
+
     // Spawn the indexer; it owns its own clone of the shared state.
     let indexer = Indexer::new(state.clone());
     let indexer_shutdown = shutdown_rx.clone();
     tokio::spawn(async move { indexer.run(indexer_shutdown).await });
+
+    // Archive writer (issue #48): moves cold events to ARCHIVE_DIR hourly when configured.
+    let archive_state = state.clone();
+    let archive_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::archive_job::run(archive_state, archive_shutdown));
+
+    // Anomaly model drift check (issue #46): PSI gauge every six hours.
+    let drift_state = state.clone();
+    let drift_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::drift_job::run(drift_state, drift_shutdown));
 
     // Shadow indexer: independent RPC node + independent snapshot, diffed
     // against the primary snapshot every 60 seconds. Divergences are dumped
