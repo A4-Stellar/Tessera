@@ -45,12 +45,11 @@ pub async fn list(
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(MAX_PAGE_SIZE);
     let all = match query.at_ledger {
-        Some(ledger) => super::time_travel::holders_at(
-            &snap.events,
-            &asset.token_contract,
-            &asset.total_supply,
-            ledger,
-        ),
+        Some(ledger) => {
+            let events = super::time_travel::events_through(&snap.events, &asset.token_contract, ledger)
+                .map_err(|e| ApiError::Unavailable(format!("archive read failed: {e:?}")))?;
+            super::time_travel::holders_at(&events, &asset.token_contract, &asset.total_supply, ledger)
+        }
         None => snap.holders.get(&id).cloned().unwrap_or_default(),
     };
     let holders = all

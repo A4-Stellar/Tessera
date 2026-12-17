@@ -17,6 +17,7 @@
     reason = "archive planning is staged until the object-storage worker is wired"
 )]
 pub mod archive;
+pub mod archive_store;
 pub mod manifest;
 pub mod partition_codec;
 pub mod cloudflare_invalidator;
