@@ -291,6 +291,11 @@ async fn main() {
     let archive_shutdown = shutdown_rx.clone();
     tokio::spawn(services::archive_job::run(archive_state, archive_shutdown));
 
+    // Anomaly model drift check (issue #46): PSI gauge every six hours.
+    let drift_state = state.clone();
+    let drift_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::drift_job::run(drift_state, drift_shutdown));
+
     // Shadow indexer: independent RPC node + independent snapshot, diffed
     // against the primary snapshot every 60 seconds. Divergences are dumped
     // into a separate RocksDB column family for forensics. A failure to open
