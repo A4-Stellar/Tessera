@@ -5,11 +5,19 @@
 //! and jitter. Rate-limit responses (HTTP 429) are handled by respecting
 //! the `Retry-After` header.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::{channel::mpsc, SinkExt, Stream, StreamExt};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, instrument, warn};
 
 use crate::error::{ApiErrorDetail, Result, TesseraError};
@@ -50,6 +58,50 @@ impl Default for ClientConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Resilience primitives
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Debug, Clone)]
+pub struct CircuitBreaker {
+    state: Arc<AtomicU8>,
+}
+
+impl Default for CircuitBreaker {
+    fn default() -> Self {
+        Self { state: Arc::new(AtomicU8::new(0)) }
+    }
+}
+
+impl CircuitBreaker {
+    pub fn state(&self) -> CircuitState {
+        match self.state.load(Ordering::SeqCst) {
+            1 => CircuitState::Open,
+            2 => CircuitState::HalfOpen,
+            _ => CircuitState::Closed,
+        }
+    }
+
+    pub fn trip(&self) {
+        self.state.store(1, Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.state.store(0, Ordering::SeqCst);
+    }
+
+    pub fn probe(&self) {
+        self.state.store(2, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -80,6 +132,8 @@ pub struct TesseraClient {
     http: Client,
     config: ClientConfig,
     base_url: Url,
+    circuit: CircuitBreaker,
+    inflight_gets: Arc<AsyncMutex<HashMap<String, Bytes>>>,
 }
 
 impl TesseraClient {
@@ -101,6 +155,8 @@ impl TesseraClient {
             http,
             config,
             base_url,
+            circuit: CircuitBreaker::default(),
+            inflight_gets: Arc::new(AsyncMutex::new(HashMap::new())),
         })
     }
 
@@ -112,6 +168,80 @@ impl TesseraClient {
     /// Get a reference to the client configuration.
     pub fn config(&self) -> &ClientConfig {
         &self.config
+    }
+
+    /// Get the current circuit state.
+    pub fn circuit_state(&self) -> CircuitState {
+        self.circuit.state()
+    }
+
+    /// Manually reset the circuit breaker.
+    pub fn reset_circuit(&self) {
+        self.circuit.reset();
+    }
+
+    /// Subscribe to indexed events over WebSocket with replay-from handshaking.
+    pub fn subscribe_events(
+        &self,
+        asset_id: u64,
+        from_seq: u64,
+    ) -> Pin<Box<dyn Stream<Item = Result<serde_json::Value>> + Send>> {
+        let base = self.config.base_url.trim_end_matches('/').to_string();
+        let ws_base = if base.starts_with("https://") {
+            format!("wss://{}", &base[8..])
+        } else if base.starts_with("http://") {
+            format!("ws://{}", &base[7..])
+        } else {
+            format!("ws://{}", base)
+        };
+        let (mut tx, rx) = mpsc::unbounded();
+        tokio::spawn(async move {
+            let mut replay = from_seq;
+            loop {
+                let url = format!("{ws_base}/v1/events/ws?asset_id={asset_id}&from_seq={replay}");
+                match tokio_tungstenite::connect_async(url).await {
+                    Ok((mut socket, _)) => {
+                        let handshake = serde_json::json!({
+                            "type": "subscribe",
+                            "asset_id": asset_id,
+                            "replay_from": replay,
+                        });
+                        let _ = socket
+                            .send(tokio_tungstenite::tungstenite::Message::Text(handshake.to_string().into()))
+                            .await;
+                        while let Some(message) = socket.next().await {
+                            match message {
+                                Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
+                                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                                        if let Some(seq) = value.get("sequence").and_then(|v| v.as_u64()) {
+                                            replay = seq.saturating_add(1);
+                                        }
+                                        if tx.send(Ok(value)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
+                                Err(error) => {
+                                    let _ = tx.send(Err(TesseraError::Connection {
+                                        message: error.to_string(), retryable: true,
+                                    })).await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(TesseraError::Connection {
+                            message: error.to_string(), retryable: true,
+                        })).await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+        Box::pin(rx)
     }
 
     // -----------------------------------------------------------------------
@@ -155,6 +285,19 @@ impl TesseraClient {
     /// Execute a request with retry logic and return the raw bytes.
     #[instrument(skip(self), fields(method, path))]
     async fn execute_raw(&self, method: Method, path: &str) -> Result<Bytes> {
+        if method == Method::GET {
+            if self.circuit.state() == CircuitState::Open {
+                return Err(TesseraError::Connection {
+                    message: "circuit breaker is open".to_string(), retryable: false,
+                });
+            }
+            let inflight = self.inflight_gets.lock().await;
+            if let Some(bytes) = inflight.get(path) {
+                return Ok(bytes.clone());
+            }
+            drop(inflight);
+        }
+
         let mut last_error: Option<TesseraError> = None;
 
         for attempt in 0..=self.config.max_retries {
@@ -165,7 +308,12 @@ impl TesseraClient {
             }
 
             match self.try_request(&method, path).await {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    if method == Method::GET {
+                        self.inflight_gets.lock().await.insert(path.to_string(), bytes.clone());
+                    }
+                    return Ok(bytes);
+                }
                 Err(e) => {
                     if !e.is_retryable() {
                         return Err(e);
