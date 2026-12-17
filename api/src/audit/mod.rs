@@ -19,6 +19,7 @@
 
 pub mod chain_verifier;
 pub mod erasure;
+pub mod erasure_keyring;
 pub mod mmr;
 
 use std::sync::{

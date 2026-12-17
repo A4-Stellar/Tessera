@@ -115,6 +115,11 @@ pub async fn feedback(
         return Err((axum::http::StatusCode::BAD_REQUEST, "submitted_by is required".to_string()));
     }
     let record = FeedbackRecord { alert_id: id, label, submitted_by: body.submitted_by };
-    record_feedback(record.clone());
+    match crate::services::db_handle::pool() {
+        Some(pool) => crate::services::anomaly_feedback::store_feedback(pool, &record)
+            .await
+            .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("feedback store failed: {e}")))?,
+        None => record_feedback(record.clone()),
+    }
     Ok(Json(record))
 }

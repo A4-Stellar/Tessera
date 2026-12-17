@@ -11,6 +11,8 @@ use axum::{
 use serde::Serialize;
 
 use crate::audit::erasure::{erase_subject, global_store};
+use crate::audit::erasure_keyring;
+use crate::services::db_handle;
 
 #[derive(Debug, Serialize)]
 pub struct EraseResponse {
@@ -41,6 +43,13 @@ pub async fn erase(
     if subject_id.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "subject_id must not be empty".to_string()));
     }
-    let shredded = erase_subject(global_store(), &subject_id);
-    Ok(Json(EraseResponse { subject_id, shredded }))
+    // Shred the durable keyring row when Postgres is configured, and the in-memory copy in every case.
+    let memory_shredded = erase_subject(global_store(), &subject_id);
+    let row_shredded = match db_handle::pool() {
+        Some(pool) => erasure_keyring::shred(pool, &subject_id)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("keyring shred failed: {e:?}")))?,
+        None => false,
+    };
+    Ok(Json(EraseResponse { subject_id, shredded: memory_shredded || row_shredded }))
 }

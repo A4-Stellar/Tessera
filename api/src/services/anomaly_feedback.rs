@@ -90,3 +90,34 @@ pub fn alert_training_weight(alert_id: &str) -> f64 {
     }
     labels.iter().map(|r| r.label.training_weight()).sum::<f64>() / labels.len() as f64
 }
+
+/// Stores a label in Postgres (the `anomaly_feedback` table). A later label from the same admin replaces the
+/// earlier one.
+pub async fn store_feedback(pool: &sqlx::PgPool, record: &FeedbackRecord) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO anomaly_feedback (alert_id, submitted_by, label) VALUES ($1, $2, $3) \
+         ON CONFLICT (alert_id, submitted_by) DO UPDATE SET label = EXCLUDED.label, submitted_at = now()",
+    )
+    .bind(&record.alert_id)
+    .bind(&record.submitted_by)
+    .bind(record.label.as_str())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Labels stored in Postgres for one alert, mean training weight included.
+pub async fn db_training_weight(pool: &sqlx::PgPool, alert_id: &str) -> Result<Option<f64>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT label FROM anomaly_feedback WHERE alert_id = $1")
+        .bind(alert_id)
+        .fetch_all(pool)
+        .await?;
+    let weights: Vec<f64> = rows
+        .iter()
+        .filter_map(|(label,)| AlertFeedback::parse(label).map(AlertFeedback::training_weight))
+        .collect();
+    if weights.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(weights.iter().sum::<f64>() / weights.len() as f64))
+}

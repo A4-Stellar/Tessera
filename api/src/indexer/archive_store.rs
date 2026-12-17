@@ -239,3 +239,54 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod benchmark {
+    use super::*;
+
+    /// Benchmark for issue #48: a single-asset ledger-range read through the manifest should be well over 10x
+    /// faster than reading every archived object. Ignored by default because it writes a large archive. Run with
+    /// `cargo test -p api archive_range_read_beats_full_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: writes a large archive and prints timings"]
+    fn archive_range_read_beats_full_scan() {
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("tessera-archive-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ArchiveStore::new(&root);
+
+        // 40 assets, 100 ledger buckets each, 50 events per bucket.
+        let mut events = Vec::new();
+        let mut id = 0u64;
+        for asset in 0..40u32 {
+            for bucket in 0..100u32 {
+                for i in 0..50u32 {
+                    id += 1;
+                    events.push(Event {
+                        id,
+                        contract: format!("ASSET{asset}"),
+                        event_type: "transfer".to_string(),
+                        ledger: bucket * manifest::LEDGER_BUCKET_SIZE + i,
+                        timestamp: None,
+                        data: serde_json::json!({ "amount": "1" }),
+                    });
+                }
+            }
+        }
+        for asset in 0..40u32 {
+            store.archive_events(&format!("ASSET{asset}"), &events).unwrap();
+        }
+
+        let ranged = Instant::now();
+        let subset = store.load_events(Some("ASSET7"), Some(5_000), Some("transfer")).unwrap();
+        let ranged_time = ranged.elapsed();
+
+        let full = Instant::now();
+        let all = store.load_events(None, None, None).unwrap();
+        let full_time = full.elapsed();
+
+        println!("ranged read: {ranged_time:?} ({} events); full scan: {full_time:?} ({} events)", subset.len(), all.len());
+        assert!(full_time.as_secs_f64() > 10.0 * ranged_time.as_secs_f64(), "expected >10x speedup");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
