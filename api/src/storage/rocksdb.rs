@@ -26,11 +26,78 @@ impl RocksLedger {
         let families = [LEDGER_STATE, ASSET_METADATA, HOLDER_BALANCES]
             .into_iter()
             .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
-        Ok(Self { db: Arc::new(DB::open_cf_descriptors(&options, path, families)?) })
+        Ok(Self {
+            db: Arc::new(DB::open_cf_descriptors(&options, path, families)?),
+        })
     }
 
     pub fn get_holder_balance(&self, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
         self.get(HOLDER_BALANCES, key)
+    }
+
+    /// Key for a `(contract_id, ledger_sequence)` holder snapshot. Fixed-width
+    /// ledger suffix keeps keys sortable so the latest snapshot is a reverse
+    /// prefix seek rather than a full scan.
+    pub fn snapshot_key(contract_id: &str, ledger: u32) -> Vec<u8> {
+        format!("{contract_id}:{ledger:020}").into_bytes()
+    }
+
+    fn snapshot_prefix(contract_id: &str) -> Vec<u8> {
+        format!("{contract_id}:").into_bytes()
+    }
+
+    /// Persist the holder state of one contract at one ledger.
+    pub fn put_holder_snapshot(
+        &self,
+        contract_id: &str,
+        ledger: u32,
+        holders: &[crate::models::Holder],
+    ) -> Result<(), rocksdb::Error> {
+        let bytes = serde_json::to_vec(holders).expect("holder snapshots are serializable");
+        self.put(
+            HOLDER_BALANCES,
+            &Self::snapshot_key(contract_id, ledger),
+            &bytes,
+        )
+    }
+
+    /// Read an exact `(contract_id, ledger_sequence)` snapshot.
+    pub fn get_holder_snapshot(
+        &self,
+        contract_id: &str,
+        ledger: u32,
+    ) -> Result<Option<Vec<crate::models::Holder>>, rocksdb::Error> {
+        let Some(bytes) = self.get(HOLDER_BALANCES, &Self::snapshot_key(contract_id, ledger))?
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
+    /// Most recent retained snapshot for a contract, with its ledger.
+    pub fn latest_holder_snapshot(
+        &self,
+        contract_id: &str,
+    ) -> Result<Option<(u32, Vec<crate::models::Holder>)>, rocksdb::Error> {
+        let handle = self
+            .db
+            .cf_handle(HOLDER_BALANCES)
+            .expect("configured column family");
+        let prefix = Self::snapshot_prefix(contract_id);
+        let mode = IteratorMode::From(&prefix, rocksdb::Direction::Reverse);
+        for item in self.db.iterator_cf(handle, mode) {
+            let (key, value) = item?;
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            let ledger = std::str::from_utf8(&key[prefix.len()..])
+                .ok()
+                .and_then(|suffix| suffix.parse::<u32>().ok());
+            if let (Some(ledger), Ok(holders)) = (ledger, serde_json::from_slice(&value)) {
+                return Ok(Some((ledger, holders)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn get(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
@@ -79,7 +146,10 @@ impl RocksLedger {
     }
 
     pub fn get_audit_entries(&self) -> Result<Vec<Vec<u8>>, rocksdb::Error> {
-        let handle = self.db.cf_handle(LEDGER_STATE).expect("configured column family");
+        let handle = self
+            .db
+            .cf_handle(LEDGER_STATE)
+            .expect("configured column family");
         let mut entries = Vec::new();
         for item in self.db.iterator_cf(handle, IteratorMode::Start) {
             let (key, value) = item?;
@@ -98,7 +168,10 @@ impl RocksLedger {
         sequence: u64,
         entry_json: &[u8],
     ) -> Result<(), rocksdb::Error> {
-        let handle = self.db.cf_handle(LEDGER_STATE).expect("configured column family");
+        let handle = self
+            .db
+            .cf_handle(LEDGER_STATE)
+            .expect("configured column family");
         let mut encoded_peaks = Vec::with_capacity(peaks.len() * 32);
         for peak in peaks {
             encoded_peaks.extend_from_slice(peak);

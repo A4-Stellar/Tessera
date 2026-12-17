@@ -1,6 +1,9 @@
+mod deploy;
 mod error;
 mod generator;
 mod options;
+mod upgrade_check;
+mod verify;
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -10,7 +13,8 @@ use clap::{Parser, Subcommand};
 pub use error::CliError;
 pub use generator::{generate_project, validate_project_name, ProjectConfig};
 pub use options::{
-    resolve_choices, AssetType, ComplianceModel, DividendStrategy, InitArgs, ProjectChoices,
+    resolve_choices, AssetType, ComplianceModel, DeployArgs, DividendStrategy, InitArgs,
+    ProjectChoices, UpgradeCheckArgs, VerifyArgs,
 };
 
 #[derive(Debug, Parser)]
@@ -28,6 +32,12 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Init(InitArgs),
+    /// Compare a live contract with the local storage schema and WASM budget.
+    UpgradeCheck(UpgradeCheckArgs),
+    /// Run local verification checks and emit JSON/SARIF.
+    Verify(VerifyArgs),
+    /// Prepare a threshold-signed contract deployment.
+    Deploy(DeployArgs),
 }
 
 pub fn run() -> Result<(), CliError> {
@@ -46,6 +56,9 @@ pub fn run_cli<C: BufRead, W: Write>(
 ) -> Result<(), CliError> {
     match cli.command {
         Command::Init(args) => run_init(args, input, output),
+        Command::UpgradeCheck(args) => upgrade_check::run(&args, output),
+        Command::Verify(args) => verify::run(&args, output),
+        Command::Deploy(args) => deploy::run(&args, input, output),
     }
 }
 
@@ -86,7 +99,9 @@ mod tests {
             "--non-interactive",
         ])
         .expect("command should parse");
-        let Command::Init(args) = cli.command;
+        let Command::Init(args) = cli.command else {
+            panic!("expected init command");
+        };
         assert_eq!(args.name, "my-rwa-asset");
         assert_eq!(args.asset_type.as_deref(), Some("real-estate"));
         assert_eq!(args.compliance_model.as_deref(), Some("kyc"));

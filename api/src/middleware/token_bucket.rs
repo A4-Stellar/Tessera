@@ -117,10 +117,7 @@ impl RedisBucketStore {
 #[async_trait]
 impl BucketStore for RedisBucketStore {
     async fn take(&self, key: &str, tier: Tier) -> Result<Decision, String> {
-        let connection = self
-            .client
-            .get_multiplexed_async_connection()
-            .await;
+        let connection = self.client.get_multiplexed_async_connection().await;
         let mut con = match connection {
             Ok(con) => con,
             Err(error) => {
@@ -271,7 +268,9 @@ impl TokenBucketState {
                 .insert(tenant_id.to_string(), (self.default_tier, Instant::now()));
             return Ok(self.default_tier);
         };
-        let capacity = row.try_get::<i64, _>("capacity").map_err(|e| e.to_string())?;
+        let capacity = row
+            .try_get::<i64, _>("capacity")
+            .map_err(|e| e.to_string())?;
         let refill_rate = row
             .try_get::<i64, _>("refill_rate")
             .map_err(|e| e.to_string())?;
@@ -282,7 +281,9 @@ impl TokenBucketState {
             || !(1..=u32::MAX as i64).contains(&refill_rate)
             || !(1..=86_400).contains(&interval)
         {
-            return Err(format!("invalid rate-limit configuration for tenant {tenant_id}"));
+            return Err(format!(
+                "invalid rate-limit configuration for tenant {tenant_id}"
+            ));
         }
         let refill_per_second = refill_rate as f64 / interval as f64;
         let tier = Tier {
@@ -303,7 +304,8 @@ fn insert_rate_limit_headers(headers: &mut HeaderMap, decision: &Decision) {
     );
     headers.insert(
         "x-ratelimit-reset",
-        HeaderValue::from(decision.reset_seconds.to_string()),
+        HeaderValue::from_str(&decision.reset_seconds.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
 }
 
@@ -356,7 +358,10 @@ pub async fn token_bucket_middleware(
             Ok(tier) => tier,
             Err(error) => {
                 tracing::error!(%error, "tenant rate-limit lookup failed");
-                return (StatusCode::SERVICE_UNAVAILABLE, "Rate-limit configuration unavailable")
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Rate-limit configuration unavailable",
+                )
                     .into_response();
             }
         },
@@ -378,12 +383,11 @@ pub async fn token_bucket_middleware(
                     ),
                 )
                     .into_response();
-                response
-                    .headers_mut()
-                    .insert(
-                        header::RETRY_AFTER,
-                        HeaderValue::from(decision.retry_after.to_string()),
-                    );
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from_str(&decision.retry_after.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                );
                 response
             };
             insert_rate_limit_headers(response.headers_mut(), &decision);

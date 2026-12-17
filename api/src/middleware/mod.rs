@@ -2,7 +2,7 @@ pub mod anonymizer;
 pub mod pii_scrubber;
 #[expect(
     dead_code,
-    reason = "superseded by the token bucket limiter; kept until its callers are migrated"
+    reason = "only RedisRateLimiter is currently used (forensics 1/hour limit); the generic middleware remains available for other routes"
 )]
 pub mod rate_limit;
 #[expect(

@@ -409,7 +409,10 @@ impl DeadLetterQueue {
 }
 
 fn poisoned_attempt_count(attempts: &[i32]) -> usize {
-    attempts.iter().filter(|attempt| is_poisoned(**attempt)).count()
+    attempts
+        .iter()
+        .filter(|attempt| is_poisoned(**attempt))
+        .count()
 }
 
 async fn update_quarantined_gauge(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -497,14 +500,11 @@ mod tests {
             assert_eq!(report.still_quarantined, 1);
             assert_eq!(report.poisoned, if expected_attempt == 5 { 1 } else { 0 });
         }
-        let (attempts, quarantined, retry_at): (
-            i32,
-            bool,
-            Option<chrono::DateTime<chrono::Utc>>,
-        ) = sqlx::query_as("SELECT attempts, quarantined, retry_at FROM failed_events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let (attempts, quarantined, retry_at): (i32, bool, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT attempts, quarantined, retry_at FROM failed_events")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!((attempts, quarantined), (5, true));
         assert!(retry_at.is_none());
 

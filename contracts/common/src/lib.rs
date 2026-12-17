@@ -11,6 +11,7 @@
 #![no_std]
 
 pub mod circuit_breaker;
+pub mod storage_schema;
 // `post_quantum` measures cost via `Env::budget()`, which only exists when
 // soroban-sdk's `testutils` feature is on. No contract uses it yet, so it is
 // only compiled for tests (or with this crate's `testutils` feature);

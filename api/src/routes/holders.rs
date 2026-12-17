@@ -45,19 +45,19 @@ pub async fn list(
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(MAX_PAGE_SIZE);
     let all = match query.at_ledger {
-        Some(ledger) => super::time_travel::holders_at(
-            &snap.events,
-            &asset.token_contract,
-            &asset.total_supply,
-            ledger,
-        ),
+        Some(ledger) => {
+            super::time_travel::holders_snapshot(
+                &state,
+                &asset.token_contract,
+                &asset.total_supply,
+                &snap.events,
+                ledger,
+            )
+            .0
+        }
         None => snap.holders.get(&id).cloned().unwrap_or_default(),
     };
-    let holders = all
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect();
+    let holders = all.into_iter().skip(offset).take(limit).collect();
     Ok(Json(holders))
 }
 
@@ -125,7 +125,11 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
 
     let query = match state
         .privacy
-        .begin(PrivateEndpoint::Holders, api_key(headers), PRIVATE_AGGREGATES)
+        .begin(
+            PrivateEndpoint::Holders,
+            api_key(headers),
+            PRIVATE_AGGREGATES,
+        )
         .await
     {
         Ok(query) => query,
@@ -146,7 +150,9 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
         holder_count: query.release_count(Aggregate::HolderCount, holder_count, &mut rng),
         transfer_volume_24h: format!(
             "{:.0}",
-            query.release(Aggregate::TransferVolume, volume, &mut rng).round()
+            query
+                .release(Aggregate::TransferVolume, volume, &mut rng)
+                .round()
         ),
         noisy: true,
     };

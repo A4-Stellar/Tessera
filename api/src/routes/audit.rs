@@ -16,8 +16,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::ApiError;
-use crate::audit::{AnchorRecord, AuditAction, AuditEntry, AuditVerificationResult, MerkleProof};
 use crate::audit::mmr::AuditMmrProofResponse;
+use crate::audit::{AnchorRecord, AuditAction, AuditEntry, AuditVerificationResult, MerkleProof};
 use crate::indexer::AppState;
 
 const DEFAULT_PAGE_SIZE: usize = 50;
@@ -154,9 +154,7 @@ pub async fn mmr_proof(
         .await
         .map(Json)
         .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "Audit MMR proof for sequence {sequence} not found"
-            ))
+            ApiError::NotFound(format!("Audit MMR proof for sequence {sequence} not found"))
         })
 }
 
@@ -231,6 +229,7 @@ mod tests {
                 axum::routing::get(list_entries).post(create_entry),
             )
             .route("/v1/audit/entries/:sequence", axum::routing::get(get_entry))
+            .route("/v1/audit/:entry_id/proof", axum::routing::get(mmr_proof))
             .route("/v1/audit/anchors", axum::routing::get(list_anchors))
             .route("/v1/audit/anchor", axum::routing::post(publish_anchor))
             .with_state(state.clone());

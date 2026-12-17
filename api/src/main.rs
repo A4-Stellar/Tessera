@@ -12,7 +12,7 @@ mod analytics;
 pub mod audit;
 #[expect(
     dead_code,
-    reason = "cache policy helpers are staged until response-cache integration"
+    reason = "stampede lock-key helpers remain available for future Redis-lock coordination and are covered by unit tests"
 )]
 mod cache;
 mod cluster;
@@ -29,12 +29,12 @@ mod indexer;
 mod middleware;
 mod models;
 mod routes;
+pub mod rsocket;
 mod security;
 mod services;
 pub mod storage;
 pub mod tracing;
 mod ws;
-pub mod rsocket;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -115,6 +115,15 @@ async fn main() {
         }
     }
 
+    // Time-travel queries use a local RocksDB snapshot index when configured,
+    // falling back to the archived Parquet tier beyond the retention horizon.
+    if let Ok(path) = std::env::var("RWA_LEDGER_DB_PATH") {
+        match storage::rocksdb::RocksLedger::open(&path) {
+            Ok(store) => state.ledger_store = Some(Arc::new(store)),
+            Err(error) => tracing::warn!(%error, %path, "time-travel RocksDB index disabled"),
+        }
+    }
+
     // Issue #26: differential privacy for aggregate endpoints.
     match analytics::differential_privacy::PrivacyEngine::from_env() {
         Ok(engine) => state.privacy = Arc::new(engine),
@@ -154,11 +163,10 @@ async fn main() {
         Ok(Some(router)) => {
             let router = Arc::new(router);
             router.spawn_health_monitor(shutdown_rx.clone());
-            if let Err(error) = sqlx::raw_sql(include_str!(
-                "db/migrations/0004_tenant_rate_limits.sql"
-            ))
-                .execute(router.primary())
-                .await
+            if let Err(error) =
+                sqlx::raw_sql(include_str!("db/migrations/0004_tenant_rate_limits.sql"))
+                    .execute(router.primary())
+                    .await
             {
                 tracing::error!(%error, "tenant rate-limit schema initialization failed");
                 std::process::exit(1);
@@ -208,6 +216,35 @@ async fn main() {
         Err(e) => {
             tracing::error!(error = %e, "database config validation failed; exiting");
             std::process::exit(1);
+        }
+    }
+
+    // Response-cache invalidation over Redis Pub/Sub. Every replica
+    // subscribes; when the leader's indexer publishes `purge:<asset_id>` all
+    // nodes drop the affected entries from their L1 cache within milliseconds.
+    // A disconnect is retried so a transient Redis restart doesn't permanently
+    // disable invalidation.
+    if let Ok(cache_url) =
+        std::env::var("RWA_CACHE_REDIS_URL").or_else(|_| std::env::var("RWA_RATE_LIMIT_REDIS_URL"))
+    {
+        match redis::Client::open(cache_url) {
+            Ok(client) => {
+                let response_cache = state.response_cache.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if let Err(error) = cache::pubsub_invalidator::run_invalidator(
+                            client.clone(),
+                            response_cache.clone(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "cache invalidator disconnected; reconnecting");
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+            }
+            Err(error) => tracing::warn!(%error, "cache invalidation disabled: invalid Redis URL"),
         }
     }
 
@@ -288,5 +325,5 @@ fn init_tracing() {
         .with(fmt::layer().with_writer(middleware::pii_scrubber::ScrubbingMakeWriter))
         .init();
 }
-pub mod graphql;
 pub mod events;
+pub mod graphql;

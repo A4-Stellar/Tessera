@@ -1,0 +1,13 @@
+{
+  "default": 131072,
+  "contracts": {
+    "common": 32768,
+    "asset-token": 131072,
+    "compliance": 131072,
+    "registry": 131072,
+    "dividend": 131072,
+    "amm": 131072,
+    "governance": 131072,
+    "vaults": 131072
+  }
+}
