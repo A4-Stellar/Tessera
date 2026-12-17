@@ -477,6 +477,126 @@ pub fn parse_contract_event(buf: &[u8]) -> Result<ContractEventView<'_>> {
     })
 }
 
+
+/// Zero-copy view of an `asset-token` partial court-order freeze event:
+/// topics = `(Symbol("freeze"), Address(account))`,
+/// data = `Vec([I128(frozen_amount), Bytes(case_id_hash)])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartialFreezeEventView<'a> {
+    pub account: AddressView<'a>,
+    pub frozen_amount: i128,
+    pub case_id_hash: &'a [u8; 32],
+}
+
+/// Zero-copy view of an `asset-token` forced clawback execution event:
+/// topics = `(Symbol("clawback"), U64(proposal_id))`,
+/// data = `Vec([Address(from), Address(to), I128(amount), String(legal_order_cid)])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClawbackEventView<'a> {
+    pub proposal_id: u64,
+    pub from: AddressView<'a>,
+    pub to: AddressView<'a>,
+    pub amount: i128,
+    pub legal_order_cid: &'a [u8],
+}
+
+/// Decode a partial freeze event from a borrowed [`ContractEventView`] with
+/// zero heap allocation. Returns `Ok(None)` if the event topic is not `"freeze"`.
+pub fn parse_partial_freeze_event<'a>(
+    view: &ContractEventView<'a>,
+) -> Result<Option<PartialFreezeEventView<'a>>> {
+    let mut topics = view.topics.iter();
+    match topics.next() {
+        Some(Ok(ScValView::Symbol(b"freeze"))) => {}
+        Some(Ok(_)) | None => return Ok(None),
+        Some(Err(e)) => return Err(e),
+    }
+    let account = match topics.next() {
+        Some(Ok(ScValView::Address(addr))) => addr,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let ScValView::Vec(Some(data_seq)) = view.data else {
+        return Ok(None);
+    };
+    let mut items = data_seq.iter();
+    let frozen_amount = match items.next() {
+        Some(Ok(ScValView::I128(amt))) => amt,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let case_id_hash = match items.next() {
+        Some(Ok(ScValView::Bytes(b))) => match <&[u8; 32]>::try_from(b) {
+            Ok(arr) => arr,
+            Err(_) => return Ok(None),
+        },
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    Ok(Some(PartialFreezeEventView {
+        account,
+        frozen_amount,
+        case_id_hash,
+    }))
+}
+
+/// Decode a forced clawback execution event from a borrowed [`ContractEventView`]
+/// with zero heap allocation. Returns `Ok(None)` if the event topic is not `"clawback"`.
+pub fn parse_clawback_event<'a>(
+    view: &ContractEventView<'a>,
+) -> Result<Option<ClawbackEventView<'a>>> {
+    let mut topics = view.topics.iter();
+    match topics.next() {
+        Some(Ok(ScValView::Symbol(b"clawback"))) => {}
+        Some(Ok(_)) | None => return Ok(None),
+        Some(Err(e)) => return Err(e),
+    }
+    let proposal_id = match topics.next() {
+        Some(Ok(ScValView::U64(id))) => id,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let ScValView::Vec(Some(data_seq)) = view.data else {
+        return Ok(None);
+    };
+    let mut items = data_seq.iter();
+    let from = match items.next() {
+        Some(Ok(ScValView::Address(addr))) => addr,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let to = match items.next() {
+        Some(Ok(ScValView::Address(addr))) => addr,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let amount = match items.next() {
+        Some(Ok(ScValView::I128(amt))) => amt,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    let legal_order_cid = match items.next() {
+        Some(Ok(ScValView::String(cid))) => cid,
+        Some(Err(e)) => return Err(e),
+        _ => return Ok(None),
+    };
+    Ok(Some(ClawbackEventView {
+        proposal_id,
+        from,
+        to,
+        amount,
+        legal_order_cid,
+    }))
+}
+
+/// Split a holder's total balance into `(available_balance, clamped_frozen_balance)`
+/// preserving the invariant `available_balance + frozen_balance == total_balance`.
+pub fn split_available_and_frozen(total_balance: i128, frozen_balance: i128) -> (i128, i128) {
+    let total = total_balance.max(0);
+    let frozen = frozen_balance.clamp(0, total);
+    (total.saturating_sub(frozen), frozen)
+}
+
 #[cfg(test)]
 mod tests {
     // This file is also included by a no-harness benchmark, where its test-only imports are unused.
@@ -678,5 +798,67 @@ mod tests {
             let b = c.to_xdr(Limits::none()).unwrap();
             assert_eq!(ScValView::from_xdr(&b), Ok(e));
         }
+    }
+
+    #[test]
+    fn parses_partial_freeze_and_clawback_events_zero_copy() {
+        let acct = xdr::ScVal::Address(xdr::ScAddress::Account(xdr::AccountId(
+            xdr::PublicKey::PublicKeyTypeEd25519(xdr::Uint256([5; 32])),
+        )));
+        let case_hash = [0x99u8; 32];
+        let freeze_ev = xdr::ContractEvent {
+            ext: xdr::ExtensionPoint::V0,
+            contract_id: Some(xdr::ContractId(xdr::Hash([1; 32]))),
+            type_: xdr::ContractEventType::Contract,
+            body: xdr::ContractEventBody::V0(xdr::ContractEventV0 {
+                topics: vec![sym("freeze"), acct.clone()].try_into().unwrap(),
+                data: xdr::ScVal::Vec(Some(
+                    vec![
+                        xdr::ScVal::I128(xdr::Int128Parts { hi: 0, lo: 600 }),
+                        xdr::ScVal::Bytes(xdr::ScBytes(case_hash.to_vec().try_into().unwrap())),
+                    ]
+                    .try_into()
+                    .unwrap(),
+                )),
+            }),
+        };
+        let bytes = freeze_ev.to_xdr(Limits::none()).unwrap();
+        let view = parse_contract_event(&bytes).unwrap();
+        let parsed = parse_partial_freeze_event(&view).unwrap().unwrap();
+        assert_eq!(parsed.account, AddressView::Account(&[5; 32]));
+        assert_eq!(parsed.frozen_amount, 600);
+        assert_eq!(parsed.case_id_hash, &case_hash);
+        assert_eq!(split_available_and_frozen(1_000, parsed.frozen_amount), (400, 600));
+        assert_eq!(split_available_and_frozen(500, 800), (0, 500));
+
+        let dst = xdr::ScVal::Address(xdr::ScAddress::Account(xdr::AccountId(
+            xdr::PublicKey::PublicKeyTypeEd25519(xdr::Uint256([8; 32])),
+        )));
+        let clawback_ev = xdr::ContractEvent {
+            ext: xdr::ExtensionPoint::V0,
+            contract_id: Some(xdr::ContractId(xdr::Hash([1; 32]))),
+            type_: xdr::ContractEventType::Contract,
+            body: xdr::ContractEventBody::V0(xdr::ContractEventV0 {
+                topics: vec![sym("clawback"), xdr::ScVal::U64(42)].try_into().unwrap(),
+                data: xdr::ScVal::Vec(Some(
+                    vec![
+                        acct,
+                        dst,
+                        xdr::ScVal::I128(xdr::Int128Parts { hi: 0, lo: 250 }),
+                        xdr::ScVal::String(xdr::ScString("bafycid".try_into().unwrap())),
+                    ]
+                    .try_into()
+                    .unwrap(),
+                )),
+            }),
+        };
+        let cbytes = clawback_ev.to_xdr(Limits::none()).unwrap();
+        let cview = parse_contract_event(&cbytes).unwrap();
+        let cparsed = parse_clawback_event(&cview).unwrap().unwrap();
+        assert_eq!(cparsed.proposal_id, 42);
+        assert_eq!(cparsed.from, AddressView::Account(&[5; 32]));
+        assert_eq!(cparsed.to, AddressView::Account(&[8; 32]));
+        assert_eq!(cparsed.amount, 250);
+        assert_eq!(cparsed.legal_order_cid, b"bafycid");
     }
 }

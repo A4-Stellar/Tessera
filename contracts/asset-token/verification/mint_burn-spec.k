@@ -96,4 +96,45 @@ module MINT-BURN-SPEC
     <k> initialize(_N, _AUTH) => .K </k>
     <initialized> true </initialized>
     <balances> _M </balances> <supply> _S </supply> <result> _ => false </result>
+
+  // Issue #542: Total supply conservation across partial court-order freezes
+  // and dual-control forced clawbacks.
+  claim [freeze-partial-conservation]:
+    <k> freezePartial(ADMIN, ACCT, F, true) ~> audit => true </k>
+    <admin> ADMIN </admin> <initialized> true </initialized>
+    <balances> (ACCT |-> B:Int) REST:Map </balances>
+    <frozen> FM => FM [ ACCT <- F ] </frozen>
+    <supply> S </supply> <result> _ => true </result>
+    requires S ==Int B +Int sumBalances(REST) andBool 0 <=Int F andBool F <=Int B
+
+  claim [clawback-existing-conservation]:
+    <k> clawback(FROM, TO, N, true, true) ~> audit => true </k>
+    <initialized> true </initialized> <liquidated> false </liquidated>
+    <balances> (FROM |-> BF:Int => FROM |-> (BF -Int N))
+               (TO |-> BT:Int => TO |-> (BT +Int N))
+               REST:Map </balances>
+    <frozen> FM => FM [ FROM <- minInt({FM [ FROM ] orDefault 0}:>Int, BF -Int N) ] </frozen>
+    <supply> S </supply> <result> _ => true </result>
+    requires S ==Int BF +Int BT +Int sumBalances(REST)
+      andBool FROM =/=Int TO andBool N >Int 0 andBool BF >=Int N
+      andBool BT >=Int 0 andBool BT +Int N <=Int maxSupply
+      andBool S <=Int maxSupply
+
+  claim [clawback-new-conservation]:
+    <k> clawback(FROM, TO, N, true, true) ~> audit => true </k>
+    <initialized> true </initialized> <liquidated> false </liquidated>
+    <balances> (FROM |-> BF:Int) REST:Map => (FROM |-> (BF -Int N)) (TO |-> N) REST </balances>
+    <frozen> FM => FM [ FROM <- minInt({FM [ FROM ] orDefault 0}:>Int, BF -Int N) ] </frozen>
+    <supply> S </supply> <result> _ => true </result>
+    requires S ==Int BF +Int sumBalances(REST)
+      andBool FROM =/=Int TO andBool notBool (TO in_keys(REST))
+      andBool N >Int 0 andBool BF >=Int N andBool S <=Int maxSupply
+
+  claim [unapproved-clawback-is-identity]:
+    <k> clawback(_FROM, _TO, _N, false, _ELAPSED) => .K </k>
+    <balances> _M </balances> <supply> _S </supply> <result> _ => false </result>
+
+  claim [timelock-active-clawback-is-identity]:
+    <k> clawback(_FROM, _TO, _N, _APPROVED, false) => .K </k>
+    <balances> _M </balances> <supply> _S </supply> <result> _ => false </result>
 endmodule

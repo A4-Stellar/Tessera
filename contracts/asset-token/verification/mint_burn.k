@@ -9,6 +9,8 @@ module MINT-BURN-SYNTAX
   syntax Command ::= initialize(Int, Bool)
                    | mint(Int, Int, Int, Bool, Bool)
                    | burn(Int, Int, Bool, Bool)
+                   | freezePartial(Int, Int, Int, Bool)
+                   | clawback(Int, Int, Int, Bool, Bool)
                    | "audit"
   syntax KItem ::= Command
 endmodule
@@ -28,6 +30,7 @@ module MINT-BURN
     <liquidated> false </liquidated>
     <supply> 0 </supply>
     <balances> .Map </balances>
+    <frozen> .Map </frozen>
     <result> false </result>
   </token>
 
@@ -105,6 +108,77 @@ module MINT-BURN
        <initialized> true </initialized> <liquidated> false </liquidated>
        <balances> M </balances> <result> _ => false </result>
     requires N >Int 0 andBool notBool (FROM in_keys(M))
+
+
+  // Issue #542: Partial court-order freeze restricts transferable balance without
+  // modifying <balances> or <supply> (preserving dividend eligibility and total
+  // supply conservation).
+  rule <k> freezePartial(ADMIN, ACCT, F, true) => .K ... </k>
+       <admin> ADMIN </admin> <initialized> true </initialized>
+       <balances> (ACCT |-> B:Int) _REST:Map </balances>
+       <frozen> FM => FM [ ACCT <- F ] </frozen>
+       <result> _ => true </result>
+    requires 0 <=Int F andBool F <=Int B
+
+  rule <k> freezePartial(CALLER, _, F, AUTH) => .K ... </k>
+       <admin> ADMIN </admin> <initialized> INIT </initialized>
+       <result> _ => false </result>
+    requires CALLER =/=Int ADMIN orBool notBool AUTH orBool notBool INIT
+      orBool F <Int 0
+
+  rule <k> freezePartial(ADMIN, ACCT, F, true) => .K ... </k>
+       <admin> ADMIN </admin> <initialized> true </initialized>
+       <balances> (ACCT |-> B:Int) _REST:Map </balances>
+       <result> _ => false </result>
+    requires F >Int B
+
+  rule <k> freezePartial(ADMIN, ACCT, F, true) => .K ... </k>
+       <admin> ADMIN </admin> <initialized> true </initialized>
+       <balances> M </balances>
+       <result> _ => false </result>
+    requires F >Int 0 andBool notBool (ACCT in_keys(M))
+
+  // Issue #542: Dual-control forced clawback requires governance guardian
+  // approval and dispute timelock expiry. Moves N tokens from FROM to TO while
+  // leaving <supply> strictly unchanged (sumBalances(M) == S conserved).
+  rule <k> clawback(FROM, TO, N, true, true) => .K ... </k>
+       <initialized> true </initialized> <liquidated> false </liquidated>
+       <balances> (FROM |-> BF:Int => FROM |-> (BF -Int N))
+                  (TO |-> BT:Int => TO |-> (BT +Int N))
+                  _REST:Map </balances>
+       <frozen> FM => FM [ FROM <- minInt({FM [ FROM ] orDefault 0}:>Int, BF -Int N) ] </frozen>
+       <supply> S </supply>
+       <result> _ => true </result>
+    requires FROM =/=Int TO andBool N >Int 0 andBool BF >=Int N
+      andBool BT >=Int 0 andBool BT +Int N <=Int maxSupply
+      andBool S <=Int maxSupply
+
+  rule <k> clawback(FROM, TO, N, true, true) => .K ... </k>
+       <initialized> true </initialized> <liquidated> false </liquidated>
+       <balances> (FROM |-> BF:Int) REST:Map => (FROM |-> (BF -Int N)) (TO |-> N) REST </balances>
+       <frozen> FM => FM [ FROM <- minInt({FM [ FROM ] orDefault 0}:>Int, BF -Int N) ] </frozen>
+       <supply> S </supply>
+       <result> _ => true </result>
+    requires FROM =/=Int TO andBool notBool (TO in_keys(REST))
+      andBool N >Int 0 andBool BF >=Int N andBool S <=Int maxSupply
+
+  rule <k> clawback(FROM, TO, N, APPROVED, ELAPSED) => .K ... </k>
+       <initialized> INIT </initialized> <liquidated> LIQUIDATED </liquidated>
+       <result> _ => false </result>
+    requires notBool INIT orBool LIQUIDATED orBool notBool APPROVED
+      orBool notBool ELAPSED orBool FROM ==Int TO orBool N <=Int 0
+
+  rule <k> clawback(FROM, TO, N, true, true) => .K ... </k>
+       <initialized> true </initialized> <liquidated> false </liquidated>
+       <balances> (FROM |-> BF:Int) _:Map </balances>
+       <result> _ => false </result>
+    requires FROM =/=Int TO andBool N >Int 0 andBool BF <Int N
+
+  rule <k> clawback(FROM, TO, N, true, true) => .K ... </k>
+       <initialized> true </initialized> <liquidated> false </liquidated>
+       <balances> M </balances>
+       <result> _ => false </result>
+    requires FROM =/=Int TO andBool N >Int 0 andBool notBool (FROM in_keys(M))
 
   rule <k> audit => (S ==Int sumBalances(M)) ... </k>
        <balances> M </balances> <supply> S </supply>

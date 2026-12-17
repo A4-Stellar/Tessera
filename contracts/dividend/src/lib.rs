@@ -18,7 +18,11 @@ use soroban_sdk::{
     BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
-pub use merkle_claims::{ClaimProof, RootMeta, RootSlot};
+pub use merkle_claims::{
+    merkle_node_hash, multi_leaf_hash, ClaimPayout, ClaimProof, EscheatmentReceipt,
+    EstateClaimRecord, MultiCurrencyClaimProof, MultiCurrencyEpoch, RootMeta, RootSlot,
+    TokenAllocation, TokenPool, TransferAgentMultisig,
+};
 
 #[contracttype]
 #[derive(Clone)]
@@ -51,6 +55,16 @@ pub enum Error {
     InvalidMerkleRoot = 11,
     InvalidMerkleProof = 12,
     InvalidClaimHolder = 13,
+    /// Issue #541: multi-currency Merkle distributions, escheatment & estate claims.
+    InvalidTaxBps = 14,
+    InvalidPoolConfig = 15,
+    EscheatmentNotReached = 16,
+    AlreadyEscheated = 17,
+    InvalidManifestHash = 18,
+    TransferAgentNotConfigured = 19,
+    InsufficientApprovals = 20,
+    ComplianceDenied = 21,
+    EstateProofMismatch = 22,
 }
 
 #[derive(Clone)]
@@ -67,6 +81,10 @@ enum DataKey {
     DistributionRoot,
     ClaimedWord(u32, u32),
     Paid(u64, Address),
+    MultiEpoch(u64),
+    MultiClaimedWord(u64, u32),
+    TransferAgentMultisig,
+    EstateClaim(u64, u32),
 }
 
 #[contract]
@@ -328,6 +346,296 @@ impl DividendContract {
     pub fn merkle_paid(env: Env, distribution_id: u64, holder: Address) -> i128 {
         merkle_claims::paid(&env, distribution_id, &holder)
     }
+
+    // ---- Issue #541: Multi-currency distributions, escheatment & estate claims ----
+
+    /// Create and fund a multi-currency Merkle distribution epoch.
+    /// Each `(token, amount)` pair in `token_allocations` is pulled from `admin`
+    /// into contract escrow atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_multi_currency_distribution(
+        env: Env,
+        admin: Address,
+        asset_token: Address,
+        token_allocations: Vec<TokenAllocation>,
+        root: BytesN<32>,
+        leaf_count: u32,
+        valid_until: u32,
+        escheatment_deadline_ledger: u32,
+        custodian_escrow: Address,
+        tax_treasury: Address,
+    ) -> u64 {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        if token_allocations.is_empty() {
+            panic_with_error!(env, Error::InvalidPoolConfig);
+        }
+
+        let contract_address = env.current_contract_address();
+        let mut pools = Vec::new(&env);
+        let mut total_all: i128 = 0;
+        let first_token = token_allocations.get(0).unwrap().token;
+
+        for alloc in token_allocations.iter() {
+            let token = alloc.token;
+            let amount = alloc.total_amount;
+            if amount <= 0 {
+                panic_with_error!(env, Error::InvalidAmount);
+            }
+            Self::token_transfer(&env, &token, &admin, &contract_address, amount);
+            total_all = total_all
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(env, Error::InvalidAmount));
+            pools.push_back(TokenPool {
+                token,
+                total_amount: amount,
+                claimed_net: 0,
+                tax_withheld: 0,
+                escheated: 0,
+            });
+        }
+
+        let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap();
+        env.storage().instance().set(&DataKey::NextId, &(id + 1));
+
+        let dist = Distribution {
+            id,
+            asset_token,
+            payment_token: first_token,
+            total_amount: total_all,
+            distributed: 0,
+            created_at: env.ledger().sequence(),
+            completed: false,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Distribution(id), &dist);
+
+        let mut all_ids: Vec<u64> = env.storage().instance().get(&DataKey::AllIds).unwrap();
+        all_ids.push_back(id);
+        env.storage().instance().set(&DataKey::AllIds, &all_ids);
+
+        merkle_claims::init_multi_currency_epoch(
+            &env,
+            id,
+            root,
+            leaf_count,
+            valid_until,
+            escheatment_deadline_ledger,
+            custodian_escrow,
+            tax_treasury,
+            pools,
+        );
+        id
+    }
+
+    /// Claim a multi-currency Merkle leaf `(holder, payout_token, gross_amount, tax_bps)`.
+    /// Pays `net_amount` to `proof.holder` and `tax_withheld` to `tax_treasury`.
+    pub fn claim_multi_currency(
+        env: Env,
+        proof: MultiCurrencyClaimProof,
+        leaf_index: u32,
+    ) -> ClaimPayout {
+        Self::require_not_paused(&env);
+        let mut dist: Distribution = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Distribution(proof.distribution_id))
+            .unwrap_or_else(|| panic_with_error!(env, Error::DistributionNotFound));
+
+        let contract_address = env.current_contract_address();
+        let recipient = proof.holder.clone();
+        let payout = merkle_claims::claim_multi_currency_for_recipient(
+            &env,
+            &proof,
+            leaf_index,
+            &recipient,
+            |token, to, amount| {
+                Self::token_transfer(&env, token, &contract_address, to, amount);
+            },
+        );
+        Self::record_claim(&env, &mut dist, payout.gross_amount);
+        payout
+    }
+
+    /// Atomically sweep all unclaimed funds across every payout token in a
+    /// multi-currency epoch to its designated `custodian_escrow` once
+    /// `escheatment_deadline_ledger` has been reached, recording the on-chain
+    /// `unclaimed_manifest_hash`.
+    pub fn sweep_escheatment(
+        env: Env,
+        admin: Address,
+        distribution_id: u64,
+        unclaimed_manifest_hash: BytesN<32>,
+    ) -> EscheatmentReceipt {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        let mut dist: Distribution = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Distribution(distribution_id))
+            .unwrap_or_else(|| panic_with_error!(env, Error::DistributionNotFound));
+
+        let contract_address = env.current_contract_address();
+        let receipt = merkle_claims::sweep_escheatment(
+            &env,
+            distribution_id,
+            unclaimed_manifest_hash,
+            |token, custodian, amount| {
+                Self::token_transfer(&env, token, &contract_address, custodian, amount);
+            },
+        );
+
+        let mut swept_total: i128 = 0;
+        for pool in receipt.swept_pools.iter() {
+            swept_total = swept_total.saturating_add(pool.escheated);
+        }
+        Self::record_claim(&env, &mut dist, swept_total);
+        receipt
+    }
+
+    /// Configure the compliance contract and transfer-agent multisig required
+    /// to authorize `claim_for_estate`.
+    pub fn configure_transfer_agent_multisig(
+        env: Env,
+        admin: Address,
+        compliance_contract: Address,
+        agents: Vec<Address>,
+        threshold: u32,
+    ) {
+        Self::require_admin(&env, &admin);
+        if threshold == 0 || threshold > agents.len() {
+            panic_with_error!(env, Error::InsufficientApprovals);
+        }
+        for i in 0..agents.len() {
+            let a = agents.get(i).unwrap();
+            for j in (i + 1)..agents.len() {
+                if agents.get(j).unwrap() == a {
+                    panic_with_error!(env, Error::Unauthorized);
+                }
+            }
+        }
+        let cfg = TransferAgentMultisig {
+            compliance_contract,
+            agents,
+            threshold,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::TransferAgentMultisig, &cfg);
+    }
+
+    /// Claim a deceased holder's unclaimed multi-currency dividend leaf on behalf
+    /// of a verified estate `claimant`, gated by the compliance transfer-agent
+    /// multisig and on-chain compliance eligibility check.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_for_estate(
+        env: Env,
+        deceased_holder: Address,
+        claimant: Address,
+        legal_proof_hash: BytesN<32>,
+        merkle_proof: MultiCurrencyClaimProof,
+        leaf_index: u32,
+        approvers: Vec<Address>,
+    ) -> ClaimPayout {
+        Self::require_not_paused(&env);
+        if legal_proof_hash == BytesN::from_array(&env, &[0u8; 32])
+            || merkle_proof.holder != deceased_holder
+        {
+            panic_with_error!(env, Error::EstateProofMismatch);
+        }
+
+        let multisig: TransferAgentMultisig = env
+            .storage()
+            .instance()
+            .get(&DataKey::TransferAgentMultisig)
+            .unwrap_or_else(|| panic_with_error!(env, Error::TransferAgentNotConfigured));
+
+        if approvers.len() < multisig.threshold {
+            panic_with_error!(env, Error::InsufficientApprovals);
+        }
+        for i in 0..approvers.len() {
+            let approver = approvers.get(i).unwrap();
+            if !multisig.agents.contains(&approver) {
+                panic_with_error!(env, Error::Unauthorized);
+            }
+            for j in (i + 1)..approvers.len() {
+                if approvers.get(j).unwrap() == approver {
+                    panic_with_error!(env, Error::InsufficientApprovals);
+                }
+            }
+            approver.require_auth();
+        }
+
+        // Verify estate claimant passes compliance eligibility.
+        let compliance_args: Vec<Val> = (claimant.clone(),).into_val(&env);
+        let allowed: bool = env.invoke_contract(
+            &multisig.compliance_contract,
+            &Symbol::new(&env, "is_allowed"),
+            compliance_args,
+        );
+        if !allowed {
+            panic_with_error!(env, Error::ComplianceDenied);
+        }
+
+        let mut dist: Distribution = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Distribution(merkle_proof.distribution_id))
+            .unwrap_or_else(|| panic_with_error!(env, Error::DistributionNotFound));
+
+        let contract_address = env.current_contract_address();
+        let payout = merkle_claims::claim_multi_currency_for_recipient(
+            &env,
+            &merkle_proof,
+            leaf_index,
+            &claimant,
+            |token, to, amount| {
+                Self::token_transfer(&env, token, &contract_address, to, amount);
+            },
+        );
+        Self::record_claim(&env, &mut dist, payout.gross_amount);
+
+        let record = EstateClaimRecord {
+            distribution_id: merkle_proof.distribution_id,
+            deceased_holder: deceased_holder.clone(),
+            claimant: claimant.clone(),
+            payout_token: merkle_proof.payout_token.clone(),
+            legal_proof_hash: legal_proof_hash.clone(),
+            net_amount: payout.net_amount,
+            tax_withheld: payout.tax_withheld,
+        };
+        env.storage().persistent().set(
+            &DataKey::EstateClaim(merkle_proof.distribution_id, leaf_index),
+            &record,
+        );
+        env.events().publish(
+            (symbol_short!("estclm"), deceased_holder),
+            (claimant, legal_proof_hash, payout.net_amount),
+        );
+        payout
+    }
+
+    pub fn get_multi_currency_epoch(env: Env, distribution_id: u64) -> MultiCurrencyEpoch {
+        merkle_claims::get_multi_currency_epoch(&env, distribution_id)
+    }
+
+    pub fn get_estate_claim(
+        env: Env,
+        distribution_id: u64,
+        leaf_index: u32,
+    ) -> Option<EstateClaimRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EstateClaim(distribution_id, leaf_index))
+    }
+
+    pub fn get_transfer_agent_multisig(env: Env) -> Option<TransferAgentMultisig> {
+        env.storage()
+            .instance()
+            .get(&DataKey::TransferAgentMultisig)
+    }
+
 
     /// Opt in or out of receiving dividend claims as an AMM purchase of the
     /// distribution's asset token. The preference is shared by all claims.
