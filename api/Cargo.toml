@@ -78,6 +78,14 @@ harness = false
 name = "proof_verification"
 harness = false
 
+[[bench]]
+name = "api_pipeline"
+harness = false
+
+[[bench]]
+name = "rocksdb_history"
+harness = false
+
 [[bin]]
 name = "tessera-api"
 path = "src/main.rs"

@@ -510,9 +510,11 @@ impl SchemaRegistryStore for InMemorySchemaRegistry {
             match guard.get(&key).and_then(|v| v.iter().max_by_key(|s| s.schema_version)) {
                 Some(latest) => {
                     if schema.compatibility != Compatibility::None {
-                        let old = AvroSchema::from_json(latest.schema_json.clone());
                         let new = AvroSchema::from_json(schema.schema_json.clone());
-                        compat_check(&old, &new, schema.compatibility)?;
+                        for previous in guard.get(&key).into_iter().flatten() {
+                            let old = AvroSchema::from_json(previous.schema_json.clone());
+                            compat_check(&old, &new, schema.compatibility)?;
+                        }
                     }
                     latest.schema_version.saturating_add(1)
                 }
@@ -709,13 +711,20 @@ impl SchemaRegistryStore for PostgresSchemaRegistry {
             .await?;
 
         let next_version = match latest {
-            Some(existing) => {
+            Some(_) => {
                 if schema.compatibility != Compatibility::None {
-                    let old = AvroSchema::from_json(existing.schema_json.clone());
                     let new = AvroSchema::from_json(schema.schema_json.clone());
-                    compat_check(&old, &new, schema.compatibility)?;
+                    let prior = self
+                        .all_versions(&schema.contract_id, &schema.event_name)
+                        .await?;
+                    for existing in prior {
+                        let old = AvroSchema::from_json(existing.schema_json);
+                        compat_check(&old, &new, schema.compatibility)?;
+                    }
                 }
-                existing.schema_version.saturating_add(1)
+                latest
+                    .as_ref()
+                    .map_or(1, |existing| existing.schema_version.saturating_add(1))
             }
             None => 1,
         };
@@ -964,6 +973,129 @@ impl AbiInspector for StaticAbiInspector {
     }
 }
 
+/// Fetch contract bytecode over Soroban RPC and extract `contractspecv0`
+/// custom sections without invoking the Soroban CLI.
+#[derive(Debug, Clone)]
+pub struct RpcAbiInspector {
+    rpc_url: String,
+    http: reqwest::Client,
+}
+
+impl RpcAbiInspector {
+    pub fn new(rpc_url: impl Into<String>) -> Self {
+        Self {
+            rpc_url: rpc_url.into(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+
+    fn leb128(data: &[u8], start: &mut usize) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in (0..35).step_by(7) {
+            let byte = *data.get(*start)?;
+            *start += 1;
+            value |= ((byte & 0x7f) as u32) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn contractspec_sections(wasm: &[u8]) -> Vec<String> {
+        if wasm.get(..4) != Some(b"\0asm".as_slice()) {
+            return Vec::new();
+        }
+        let mut offset = 8usize;
+        let mut found = Vec::new();
+        while offset < wasm.len() {
+            let section = wasm[offset];
+            offset += 1;
+            let Some(size) = Self::leb128(wasm, &mut offset) else { break };
+            let end = offset.saturating_add(size as usize).min(wasm.len());
+            if section == 0 && offset < end {
+                let mut cursor = offset;
+                let Some(name_len) = Self::leb128(wasm, &mut cursor) else {
+                    offset = end;
+                    continue;
+                };
+                let name_end = cursor.saturating_add(name_len as usize).min(end);
+                let name = String::from_utf8_lossy(&wasm[cursor..name_end]);
+                if name == "contractspecv0" {
+                    let payload = &wasm[name_end..end];
+                    if let Ok(value) = serde_json::from_slice::<Value>(payload) {
+                        if let Ok(spec) = parse_abi_json(&value) {
+                            found.push(spec.events.into_iter().map(|e| format!("{}:{:?}", e.name, e.fields)).collect::<String>());
+                        }
+                    } else {
+                        found.push(String::from_utf8_lossy(payload).into_owned());
+                    }
+                }
+            }
+            offset = end;
+        }
+        found
+    }
+}
+
+#[async_trait]
+impl AbiInspector for RpcAbiInspector {
+    async fn inspect(&self, contract_id: &str) -> SchemaResult<AbiSpec> {
+        let key = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            contract_id.as_bytes(),
+        );
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getLedgerEntries",
+            "params": { "keys": [key] }
+        });
+        let response = self
+            .http
+            .post(&self.rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| SchemaError::Abi(error.to_string()))?
+            .error_for_status()
+            .map_err(|error| SchemaError::Abi(error.to_string()))?;
+        let rpc: Value = response
+            .json()
+            .await
+            .map_err(|error| SchemaError::Abi(error.to_string()))?;
+        let entries = rpc.pointer("/result/entries").and_then(Value::as_array);
+        let mut abi = AbiSpec::default();
+        for entry in entries.into_iter().flatten() {
+            let Some(xdr) = entry.get("xdr").and_then(Value::as_str) else { continue };
+            let Ok(raw) = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                xdr,
+            ) else { continue };
+            for payload in raw
+                .windows(4)
+                .enumerate()
+                .filter(|(_, magic)| *magic == b"\0asm")
+                .flat_map(|(offset, _)| Self::contractspec_sections(&raw[offset..]))
+            {
+                if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                    let parsed = parse_abi_json(&value)?;
+                    abi.events.extend(parsed.events);
+                }
+            }
+        }
+        if abi.events.is_empty() {
+            return Err(SchemaError::Abi(format!(
+                "no contractspecv0 custom section found for {contract_id}"
+            )));
+        }
+        Ok(abi)
+    }
+}
+
 /// Map a Soroban spec type name to an Avro type. `Option<T>` becomes a
 /// `["null", T]` union; containers recurse into their element type.
 pub fn spec_type_to_avro(type_name: &str) -> Value {
@@ -1098,7 +1230,22 @@ where
     let mut last = None;
     for event in &events {
         let schema = event_schema_from_spec(contract_id, contract_hash, event, compatibility);
-        store.register(schema.clone()).await?;
+        if let Err(error) = store.register(schema.clone()).await {
+            tracing::error!(
+                contract_id,
+                contract_hash,
+                event_name = %schema.event_name,
+                error = %error,
+                "contract ABI schema rejected; event routed to DLQ"
+            );
+            metrics::counter!(
+                "rwa_schema_registry_rejections_total",
+                "contract_id" => contract_id.to_string(),
+                "event" => schema.event_name.clone()
+            )
+            .increment(1);
+            return Err(error);
+        }
         metrics::counter!("rwa_schema_registry_sync_total", "event" => schema.event_name.clone())
             .increment(1);
         last = Some(schema);
