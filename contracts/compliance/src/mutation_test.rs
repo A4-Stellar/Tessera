@@ -9,15 +9,15 @@
 
 use crate::{ComplianceContract, ComplianceContractClient, ComplianceStatus, DataKey, KycRecord};
 use soroban_sdk::{
-    symbol_short,
     testutils::{Address as _, Ledger},
-    Address, Env,
+    Address, Env, String,
 };
 
 #[test]
 fn test_kyc_exact_expiry_boundary_kills_relational_mutant() {
     let env = Env::default();
-    let contract_id = env.register_contract(None, ComplianceContract);
+    env.mock_all_auths();
+    let contract_id = env.register(ComplianceContract, ());
     let client = ComplianceContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     client.initialize(&admin);
@@ -28,9 +28,10 @@ fn test_kyc_exact_expiry_boundary_kills_relational_mutant() {
     // Register user with Approved status expiring at ledger 1500
     env.as_contract(&contract_id, || {
         let record = KycRecord {
+            address: user.clone(),
             status: ComplianceStatus::Approved,
-            jurisdiction: symbol_short!("US"),
-            accredited: true,
+            jurisdiction: String::from_str(&env, "US"),
+            verified_at: 0,
             expires_at: expiry_sequence,
         };
         env.storage()
@@ -68,7 +69,8 @@ fn test_kyc_exact_expiry_boundary_kills_relational_mutant() {
 #[test]
 fn test_persistent_storage_kills_temporary_storage_mutant() {
     let env = Env::default();
-    let contract_id = env.register_contract(None, ComplianceContract);
+    env.mock_all_auths();
+    let contract_id = env.register(ComplianceContract, ());
     let client = ComplianceContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     client.initialize(&admin);
@@ -78,9 +80,10 @@ fn test_persistent_storage_kills_temporary_storage_mutant() {
     // Write record to persistent storage
     env.as_contract(&contract_id, || {
         let record = KycRecord {
+            address: user.clone(),
             status: ComplianceStatus::Approved,
-            jurisdiction: symbol_short!("UK"),
-            accredited: false,
+            jurisdiction: String::from_str(&env, "UK"),
+            verified_at: 0,
             expires_at: 0,
         };
         env.storage()
@@ -98,7 +101,8 @@ fn test_persistent_storage_kills_temporary_storage_mutant() {
 #[test]
 fn test_is_allowed_negation_mutant_killed() {
     let env = Env::default();
-    let contract_id = env.register_contract(None, ComplianceContract);
+    env.mock_all_auths();
+    let contract_id = env.register(ComplianceContract, ());
     let client = ComplianceContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     client.initialize(&admin);

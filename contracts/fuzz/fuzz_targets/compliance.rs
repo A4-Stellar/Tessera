@@ -22,7 +22,10 @@
 use libfuzzer_sys::fuzz_target;
 
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String as SdkString};
-use tessera_compliance::{ComplianceContract, ComplianceContractClient, ComplianceStatus};
+use tessera_compliance::{
+    ComplianceContract, ComplianceContractClient, ComplianceStatus, ExemptContractKind,
+    WashTradeConfig,
+};
 use tessera_fuzz_harness::{
     assert_conserved, check_no_trap, finding, step_ledger, succeeded, Input, MAX_OPS,
 };
@@ -81,6 +84,16 @@ fuzz_target!(|data: &[u8]| {
         .collect::<Vec<_>>();
 
     c.initialize(&admin);
+    let amm_venue = Address::generate(&env);
+    c.set_wash_trade_config(
+        &admin,
+        &WashTradeConfig {
+            cooldown_ledgers: 20,
+            ring_capacity: 8,
+            block_on_detect: true,
+        },
+    );
+    c.set_exempt_contract(&admin, &amm_venue, &ExemptContractKind::Amm);
 
     // Shadow state mirroring the contract, so the expected outcome of each
     // operation can be asserted rather than merely observed. Deliberately
@@ -102,7 +115,7 @@ fuzz_target!(|data: &[u8]| {
         let j = jurisdictions[input.below(JURISDICTIONS)].clone();
         step_ledger(&env, &mut input);
 
-        match input.below(16) {
+        match input.below(19) {
             // ---- allowlist lifecycle ---------------------------------------
             0 | 1 => {
                 // 0 = never expires; otherwise an expiry in the past or future.
@@ -448,6 +461,79 @@ fuzz_target!(|data: &[u8]| {
                     assert!(
                         c.get_record(&a).is_some(),
                         "allowlist entry without a backing record"
+                    );
+                }
+            }
+            // ---- wash-trade & circular self-transfer detection (#537) ------
+            15 => {
+                // Legitimate AMM routing must never trigger false positives.
+                let amount = (input.below(10_000) as i128) + 1;
+                let r1 = c.try_check_and_record_transfer(&who, &amm_venue, &amount);
+                check_no_trap(&r1, "compliance::check_and_record_transfer(to_amm)");
+                let r2 = c.try_check_and_record_transfer(&amm_venue, &who, &amount);
+                check_no_trap(&r2, "compliance::check_and_record_transfer(from_amm)");
+                if !paused {
+                    assert_eq!(
+                        r1.ok().and_then(|v| v.ok()),
+                        Some(true),
+                        "whitelisted AMM inbound transfer produced a false positive"
+                    );
+                    assert_eq!(
+                        r2.ok().and_then(|v| v.ok()),
+                        Some(true),
+                        "whitelisted AMM outbound transfer produced a false positive"
+                    );
+                }
+            }
+            16 => {
+                // Direct self-transfer and 2-hop reciprocal cycle must be
+                // deterministically blocked within the cooldown window.
+                let amount = (input.below(10_000) as i128) + 1;
+                let self_r = c.try_check_and_record_transfer(&who, &who, &amount);
+                check_no_trap(&self_r, "compliance::check_and_record_transfer(self)");
+                if !paused {
+                    assert_eq!(
+                        self_r.ok().and_then(|v| v.ok()),
+                        Some(false),
+                        "direct circular self-transfer was not blocked"
+                    );
+                }
+
+                let a = Address::generate(&env);
+                let b = Address::generate(&env);
+                let leg1 = c.try_check_and_record_transfer(&a, &b, &amount);
+                check_no_trap(&leg1, "compliance::check_and_record_transfer(2hop_1)");
+                let leg2 = c.try_check_and_record_transfer(&b, &a, &amount);
+                check_no_trap(&leg2, "compliance::check_and_record_transfer(2hop_2)");
+                if !paused {
+                    assert_eq!(leg1.ok().and_then(|v| v.ok()), Some(true));
+                    assert_eq!(
+                        leg2.ok().and_then(|v| v.ok()),
+                        Some(false),
+                        "2-hop circular transfer A->B->A was not blocked"
+                    );
+                }
+            }
+            17 => {
+                // 3-hop circular transfer A -> B -> C -> A within cooldown
+                // must be deterministically blocked.
+                let amount = (input.below(10_000) as i128) + 1;
+                let a = Address::generate(&env);
+                let b = Address::generate(&env);
+                let d = Address::generate(&env);
+                let r1 = c.try_check_and_record_transfer(&a, &b, &amount);
+                let r2 = c.try_check_and_record_transfer(&b, &d, &amount);
+                let r3 = c.try_check_and_record_transfer(&d, &a, &amount);
+                check_no_trap(&r1, "compliance::check_and_record_transfer(3hop_1)");
+                check_no_trap(&r2, "compliance::check_and_record_transfer(3hop_2)");
+                check_no_trap(&r3, "compliance::check_and_record_transfer(3hop_3)");
+                if !paused {
+                    assert_eq!(r1.ok().and_then(|v| v.ok()), Some(true));
+                    assert_eq!(r2.ok().and_then(|v| v.ok()), Some(true));
+                    assert_eq!(
+                        r3.ok().and_then(|v| v.ok()),
+                        Some(false),
+                        "3-hop circular transfer A->B->C->A was not blocked"
                     );
                 }
             }
