@@ -9,6 +9,7 @@
 
 pub mod kms;
 pub mod kms_adapter;
+pub mod failover;
 pub mod policy;
 
 pub use kms::{
@@ -16,4 +17,5 @@ pub use kms::{
     KmsClient, KmsError, KmsSignRequest, KmsSignResponse, KmsSigner, MessageType, SecretBytes,
     SignerError, SigningAlgorithm, MAINNET_PASSPHRASE, MAX_SIGNATURES, TESTNET_PASSPHRASE,
 };
+pub use failover::{sign_and_audit, MultiRegionKmsClient, Region, RegionProbe, SignAuditError};
 pub use policy::{PolicyRule, PolicySignError, PolicyViolation, SigningPolicy, SpendTracker};
