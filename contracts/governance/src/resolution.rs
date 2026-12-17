@@ -21,7 +21,10 @@
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error,
-    xdr::ToXdr, Address, BytesN, Env, Symbol, Val, Vec,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, Symbol, Val, Vec,
+};
+use tessera_common::post_quantum::{
+    self, HybridPqProof, MlDsaError, SecurityLevel, SplitSignatureMeta, VerificationMode,
 };
 
 /// The contract call a resolution executes once approved.
@@ -74,6 +77,10 @@ pub enum Error {
     ResolutionExpired = 8,
     AlreadyExecuted = 9,
     AlreadyApproved = 10,
+    PqAuthFailed = 11,
+    PqAttestationExpired = 12,
+    PqReplayDetected = 13,
+    PqNativeVerifyUnavailable = 14,
 }
 
 #[derive(Clone)]
@@ -262,7 +269,100 @@ impl GovernanceContract {
         env.storage().instance().get(&DataKey::Board).unwrap()
     }
 
+    // ---- Hybrid Post-Quantum Governance Auth (Issue #540) ----
+
+    /// Configure the MPC oracle threshold public key and verification mode.
+    pub fn configure_pq_oracle(
+        env: Env,
+        member: Address,
+        oracle_threshold_pk: BytesN<32>,
+        mode: VerificationMode,
+    ) {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        post_quantum::configure_oracle(&env, oracle_threshold_pk, mode);
+    }
+
+    /// Migration toggle to swap in native Soroban `ml_dsa_verify` host function.
+    pub fn set_pq_verification_mode(env: Env, member: Address, mode: VerificationMode) {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        post_quantum::set_verification_mode(&env, mode)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e));
+    }
+
+    /// Register a board member's hybrid `(ed25519_pk, ml_dsa_pk)` keypair indexed
+    /// by `SHA-256(ml_dsa_pk)` in persistent storage.
+    pub fn register_member_pq_key(
+        env: Env,
+        member: Address,
+        ed25519_pk: BytesN<32>,
+        ml_dsa_pk: Bytes,
+        level: SecurityLevel,
+    ) -> BytesN<32> {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        post_quantum::register_pq_key(&env, &ed25519_pk, &ml_dsa_pk, level)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e))
+    }
+
+    /// Upload a signature chunk into persistent split storage for high-value
+    /// governance resolutions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_pq_signature_chunk(
+        env: Env,
+        member: Address,
+        tx_hash: BytesN<32>,
+        key_hash: BytesN<32>,
+        level: SecurityLevel,
+        chunk_index: u32,
+        total_chunks: u32,
+        chunk: Bytes,
+    ) -> SplitSignatureMeta {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        post_quantum::store_signature_chunk(
+            &env,
+            &tx_hash,
+            &key_hash,
+            level,
+            chunk_index,
+            total_chunks,
+            &chunk,
+        )
+        .unwrap_or_else(|e| Self::panic_pq_error(&env, e))
+    }
+
+    /// Approve a resolution using hybrid post-quantum dual-signature auth
+    /// (on-chain Ed25519 + MPC oracle ML-DSA L2/L3 attestation over `action_hash`).
+    pub fn approve_resolution_pq(
+        env: Env,
+        member: Address,
+        resolution_id: u64,
+        action_hash: BytesN<32>,
+        pq_proof: HybridPqProof,
+    ) -> bool {
+        post_quantum::verify_hybrid_pq_auth(&env, &action_hash, &pq_proof)
+            .unwrap_or_else(|e| Self::panic_pq_error(&env, e));
+        Self::approve_resolution(env, member, resolution_id, action_hash)
+    }
+
     // ---- internal ----
+
+    fn panic_pq_error(env: &Env, err: MlDsaError) -> ! {
+        match err {
+            MlDsaError::AttestationExpired => panic_with_error!(env, Error::PqAttestationExpired),
+            MlDsaError::NonceAlreadyUsed => panic_with_error!(env, Error::PqReplayDetected),
+            MlDsaError::NativeHostVerifyUnavailable => {
+                panic_with_error!(env, Error::PqNativeVerifyUnavailable)
+            }
+            _ => panic_with_error!(env, Error::PqAuthFailed),
+        }
+    }
 
     fn require_member(env: &Env, board: &BoardConfig, address: &Address) {
         if !board.members.contains(address) {

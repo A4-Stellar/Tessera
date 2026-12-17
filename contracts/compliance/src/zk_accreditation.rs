@@ -159,7 +159,8 @@ impl ZkAccreditationContract {
         input_data.append(&Bytes::from_array(env, &public_inputs.threshold.to_be_bytes()));
         input_data.append(&Bytes::from_array(env, &public_inputs.timestamp.to_be_bytes()));
         
-        env.crypto().sha256(&input_data)
+        let _ = ic_points;
+        Bytes::from_array(env, &env.crypto().sha256(&input_data).to_array())
     }
 
     /// Verify pairing equation (simplified for demonstration)
@@ -256,7 +257,7 @@ mod tests {
     #[test]
     fn test_accreditation_verification() {
         let env = Env::default();
-        let contract_id = env.register_contract(None, ZkAccreditationContract);
+        let contract_id = env.register(ZkAccreditationContract, ());
         let client = ZkAccreditationContractClient::new(&env, &contract_id);
 
         // Initialize with verification key
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     fn test_expired_proof() {
         let env = Env::default();
-        let contract_id = env.register_contract(None, ZkAccreditationContract);
+        let contract_id = env.register(ZkAccreditationContract, ());
         let client = ZkAccreditationContractClient::new(&env, &contract_id);
 
         let vk = create_mock_verification_key(&env);
@@ -299,7 +300,7 @@ mod tests {
     #[test]
     fn test_below_threshold() {
         let env = Env::default();
-        let contract_id = env.register_contract(None, ZkAccreditationContract);
+        let contract_id = env.register(ZkAccreditationContract, ());
         let client = ZkAccreditationContractClient::new(&env, &contract_id);
 
         let vk = create_mock_verification_key(&env);

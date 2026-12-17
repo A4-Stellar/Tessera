@@ -91,3 +91,35 @@ mod tests {
         assert_eq!(high.count, 0);
     }
 }
+
+/// `POST /v1/admin/security/anomalies/:id/feedback` - an admin labels an alert (issue #46). Labels feed the
+/// training weight of the alert (see `services::anomaly_feedback`).
+#[derive(Debug, Deserialize)]
+pub struct FeedbackBody {
+    pub label: String,
+    pub submitted_by: String,
+}
+
+pub async fn feedback(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<FeedbackBody>,
+) -> Result<Json<crate::services::anomaly_feedback::FeedbackRecord>, (axum::http::StatusCode, String)> {
+    use crate::services::anomaly_feedback::{record_feedback, AlertFeedback, FeedbackRecord};
+    let label = AlertFeedback::parse(&body.label).ok_or_else(|| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            "label must be one of true_positive, false_positive, benign_corporate_action".to_string(),
+        )
+    })?;
+    if body.submitted_by.trim().is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "submitted_by is required".to_string()));
+    }
+    let record = FeedbackRecord { alert_id: id, label, submitted_by: body.submitted_by };
+    match crate::services::db_handle::pool() {
+        Some(pool) => crate::services::anomaly_feedback::store_feedback(pool, &record)
+            .await
+            .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("feedback store failed: {e}")))?,
+        None => record_feedback(record.clone()),
+    }
+    Ok(Json(record))
+}

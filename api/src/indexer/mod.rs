@@ -42,6 +42,9 @@ pub mod shadow;
 pub mod state_reconstitution;
 pub mod stream_processor;
 pub mod xdr_parser;
+pub mod rpc_quorum;
+pub mod tx_motifs;
+pub mod flink_pipeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -245,6 +248,8 @@ pub struct AppState {
     pub velocity: Arc<crate::analytics::velocity::VelocityTracker>,
     /// Quarantine for unparseable events; `None` without a database (issue #163).
     pub dlq: Option<Arc<dlq::DeadLetterQueue>>,
+    /// PostgreSQL router used by database-backed asset search.
+    pub search_db: Option<Arc<crate::db::DbRouter>>,
     /// Leader-election role; standalone nodes are always leader (issue #159).
     pub node_role: tokio::sync::watch::Receiver<NodeRole>,
     /// Append-only MMR of indexed-ledger checkpoints for light-client
@@ -290,6 +295,7 @@ impl AppState {
             stream_processor: Arc::new(stream_processor::StreamProcessor::new()),
             velocity: Arc::default(),
             dlq: None,
+            search_db: None,
             node_role: tokio::sync::watch::channel(NodeRole::Leader).1,
             mmr: Arc::default(),
             privacy: Arc::new(crate::analytics::differential_privacy::PrivacyEngine::disabled()),
@@ -1006,6 +1012,7 @@ impl Indexer {
             .collect();
         self.state.anomalies.observe_events(&fresh);
         self.state.velocity.observe(&fresh, chrono::Utc::now());
+        crate::graphql::subscriptions::publish_fresh_events(&fresh, &crate::graphql::subscriptions::global_bus());
         self.state
             .stream_processor
             .ingest_events(&events, &assets)

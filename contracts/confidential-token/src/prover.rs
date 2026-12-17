@@ -7,8 +7,12 @@
 //! 32 secret, uniformly random bytes that are never reused.
 
 use soroban_sdk::crypto::bls12_381::{Fr, G1Affine};
-use soroban_sdk::{Bytes, BytesN, Env, Vec};
+use soroban_sdk::{contracttype, Bytes, BytesN, Env, Vec};
 
+use crate::audit::{
+    self, AuditPayload, ChaumPedersenProof, ElGamalCiphertext, OptionalStealthOutput,
+    StealthMetaAddress, StealthOutput,
+};
 use crate::bulletproofs::{Generators, RangeProof, Transcript};
 use crate::pedersen::{self, fr_u64, Point};
 
@@ -282,4 +286,241 @@ pub fn prove(
         ipp_b: b.get_unchecked(0).to_bytes(),
     };
     (proof, commitments)
+}
+
+/// Encrypt `value` under the regulator threshold public key `auditor_pk` and
+/// produce a Chaum-Pedersen ZK equality proof binding the ciphertext to
+/// `amount_commitment = value*G + blinding*H`.
+pub fn prove_audit_equality(
+    env: &Env,
+    auditor_pk: &Point,
+    value: &Fr,
+    blinding: &Fr,
+    amount_commitment: &Point,
+    context: &Bytes,
+    stealth_output: OptionalStealthOutput,
+    encrypted_audit_memo: Bytes,
+    seed: &BytesN<32>,
+) -> AuditPayload {
+    let bls = env.crypto().bls12_381();
+    let mut rng = Rng {
+        env: env.clone(),
+        seed: seed.clone(),
+        counter: 10_000,
+    };
+    let g = pedersen::value_base(env);
+    let h = pedersen::blinding_base(env);
+    let p_aud = G1Affine::from_bytes(auditor_pk.clone());
+
+    // Ephemeral ElGamal nonce k
+    let k = rng.scalar();
+    let c1 = bls.g1_mul(&g, &k).to_bytes();
+    let c2 = {
+        let mut pts = Vec::new(env);
+        pts.push_back(g.clone());
+        pts.push_back(p_aud.clone());
+        let mut sc = Vec::new(env);
+        sc.push_back(value.clone());
+        sc.push_back(k.clone());
+        bls.g1_msm(pts, sc).to_bytes()
+    };
+    let ciphertext = ElGamalCiphertext { c1, c2 };
+
+    // Chaum-Pedersen commitments
+    let a_v = rng.scalar();
+    let a_r = rng.scalar();
+    let a_k = rng.scalar();
+
+    let t_c = {
+        let mut pts = Vec::new(env);
+        pts.push_back(g.clone());
+        pts.push_back(h);
+        let mut sc = Vec::new(env);
+        sc.push_back(a_v.clone());
+        sc.push_back(a_r.clone());
+        bls.g1_msm(pts, sc).to_bytes()
+    };
+    let t_1 = bls.g1_mul(&g, &a_k).to_bytes();
+    let t_2 = {
+        let mut pts = Vec::new(env);
+        pts.push_back(g);
+        pts.push_back(p_aud);
+        let mut sc = Vec::new(env);
+        sc.push_back(a_v.clone());
+        sc.push_back(a_k.clone());
+        bls.g1_msm(pts, sc).to_bytes()
+    };
+
+    let e = audit::compute_challenge(
+        env,
+        context,
+        auditor_pk,
+        amount_commitment,
+        &ciphertext,
+        &t_c,
+        &t_1,
+        &t_2,
+    );
+
+    let z_v = bls.fr_add(&a_v, &bls.fr_mul(&e, value));
+    let z_r = bls.fr_add(&a_r, &bls.fr_mul(&e, blinding));
+    let z_k = bls.fr_add(&a_k, &bls.fr_mul(&e, &k));
+
+    let equality_proof = ChaumPedersenProof {
+        t_c,
+        t_1,
+        t_2,
+        z_v: z_v.to_bytes(),
+        z_r: z_r.to_bytes(),
+        z_k: z_k.to_bytes(),
+    };
+
+    AuditPayload {
+        ciphertext,
+        equality_proof,
+        stealth_output,
+        encrypted_audit_memo,
+    }
+}
+
+/// Derive a one-time stealth output for a recipient's `StealthMetaAddress`.
+pub fn derive_stealth_output(
+    env: &Env,
+    meta: &StealthMetaAddress,
+    ephemeral_scalar: &Fr,
+) -> StealthOutput {
+    let bls = env.crypto().bls12_381();
+    let g = pedersen::value_base(env);
+    let ephemeral_pk = bls.g1_mul(&g, ephemeral_scalar).to_bytes();
+    let shared = bls
+        .g1_mul(&G1Affine::from_bytes(meta.scan_pk.clone()), ephemeral_scalar)
+        .to_bytes();
+
+    let mut preimage = Bytes::from_slice(env, b"tessera.stealth.v1");
+    preimage.append(&Bytes::from_array(env, &shared.to_array()));
+    let digest = env.crypto().sha256(&preimage).to_bytes();
+    let view_tag = u32::from(digest.to_array()[0]);
+    let tweak = Fr::from_bytes(digest);
+
+    let tweak_pt = bls.g1_mul(&g, &tweak).to_bytes();
+    let one_time_key = pedersen::add(env, &meta.spend_pk, &tweak_pt);
+
+    StealthOutput {
+        ephemeral_pk,
+        one_time_key,
+        view_tag,
+    }
+}
+
+/// Shamir `t-of-n` secret share of the BLS12-381 auditor view key.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlsViewKeyShare {
+    pub index: u32,
+    pub secret_share: BytesN<32>,
+    pub public_share: Point,
+}
+
+/// Split an auditor secret key into `n` shares with threshold `t` over BLS12-381 `Fr`.
+/// Returns `(combined_public_key, shares)`.
+pub fn split_auditor_secret(
+    env: &Env,
+    threshold: u32,
+    total_shares: u32,
+    seed: &BytesN<32>,
+) -> (Point, Vec<BlsViewKeyShare>) {
+    assert!(threshold >= 2 && threshold <= total_shares);
+    let bls = env.crypto().bls12_381();
+    let g = pedersen::value_base(env);
+    let mut rng = Rng {
+        env: env.clone(),
+        seed: seed.clone(),
+        counter: 20_000,
+    };
+
+    let mut coeffs = Vec::new(env);
+    for _ in 0..threshold {
+        coeffs.push_back(rng.scalar());
+    }
+    let master_secret = coeffs.get_unchecked(0);
+    let master_pk = bls.g1_mul(&g, &master_secret).to_bytes();
+
+    let mut shares = Vec::new(env);
+    for i in 1..=total_shares {
+        let x = fr_u64(env, u64::from(i));
+        let mut y = fr_u64(env, 0);
+        let mut x_pow = fr_u64(env, 1);
+        for c in coeffs.iter() {
+            y = bls.fr_add(&y, &bls.fr_mul(&c, &x_pow));
+            x_pow = bls.fr_mul(&x_pow, &x);
+        }
+        let pub_share = bls.g1_mul(&g, &y).to_bytes();
+        shares.push_back(BlsViewKeyShare {
+            index: i,
+            secret_share: y.to_bytes(),
+            public_share: pub_share,
+        });
+    }
+    (master_pk, shares)
+}
+
+/// Compute a regulator's partial decryption `D_i = share_i * c1`.
+pub fn partial_decrypt(env: &Env, share: &BlsViewKeyShare, ciphertext: &ElGamalCiphertext) -> (u32, Point) {
+    let bls = env.crypto().bls12_381();
+    let d_i = bls
+        .g1_mul(
+            &G1Affine::from_bytes(ciphertext.c1.clone()),
+            &Fr::from_bytes(share.secret_share.clone()),
+        )
+        .to_bytes();
+    (share.index, d_i)
+}
+
+/// Combine `t` partial decryptions using Lagrange interpolation at 0 and
+/// recover the plaintext amount `v` in `[0, max_amount]`.
+pub fn threshold_decrypt_amount(
+    env: &Env,
+    ciphertext: &ElGamalCiphertext,
+    partials: &[(u32, Point)],
+    max_amount: u64,
+) -> Option<u64> {
+    if partials.is_empty() {
+        return None;
+    }
+    let bls = env.crypto().bls12_381();
+    let mut pts = Vec::new(env);
+    let mut lambdas = Vec::new(env);
+
+    for (i_idx, d_i) in partials.iter() {
+        let xi = fr_u64(env, u64::from(*i_idx));
+        let mut num = fr_u64(env, 1);
+        let mut den = fr_u64(env, 1);
+        for (j_idx, _) in partials.iter() {
+            if i_idx == j_idx {
+                continue;
+            }
+            let xj = fr_u64(env, u64::from(*j_idx));
+            num = bls.fr_mul(&num, &pedersen::fr_neg(env, &xj));
+            den = bls.fr_mul(&den, &bls.fr_sub(&xi, &xj));
+        }
+        let lambda = bls.fr_mul(&num, &bls.fr_inv(&den));
+        pts.push_back(G1Affine::from_bytes(d_i.clone()));
+        lambdas.push_back(lambda);
+    }
+
+    let combined_d = bls.g1_msm(pts, lambdas).to_bytes();
+    let m_point = pedersen::sub(env, &ciphertext.c2, &combined_d);
+
+    // Recover v from M = v * G (small-range scan for test/audit verification).
+    let g = pedersen::value_base(env);
+    let mut cur = pedersen::identity(env);
+    for v in 0..=max_amount {
+        if cur == m_point {
+            return Some(v);
+        }
+        cur = bls
+            .g1_add(&G1Affine::from_bytes(cur), &g)
+            .to_bytes();
+    }
+    None
 }

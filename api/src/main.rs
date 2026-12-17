@@ -30,6 +30,7 @@ mod middleware;
 mod models;
 mod routes;
 pub mod rsocket;
+mod rsocket_stream;
 mod security;
 mod services;
 pub mod storage;
@@ -186,22 +187,32 @@ async fn main() {
         shutdown_rx.clone(),
     );
 
+    // Issue #584: optional NATS JetStream regional edge replication mirror.
+    if let Some(js_cfg) = cluster::jetstream_replication::JetStreamReplicationConfig::from_env() {
+        tracing::info!(
+            stream = %js_cfg.stream_name,
+            "starting NATS JetStream regional edge replication mirror"
+        );
+        let _edge_snapshot = cluster::jetstream_replication::spawn_edge_mirror(
+            js_cfg,
+            None,
+            shutdown_rx.clone(),
+        );
+    }
+
     // Issue #95: probe read replicas for availability and replication lag.
     match db::DbRouter::from_env() {
         Ok(Some(router)) => {
             let router = Arc::new(router);
             router.spawn_health_monitor(shutdown_rx.clone());
-            if let Err(error) =
-                sqlx::raw_sql(include_str!("db/migrations/0004_tenant_rate_limits.sql"))
-                    .execute(router.primary())
-                    .await
+            state.search_db = Some(Arc::clone(&router));
+            if let Err(error) = sqlx::raw_sql(include_str!("db/migrations/0005_asset_search.sql"))
+                .execute(router.primary())
+                .await
             {
-                tracing::error!(%error, "tenant rate-limit schema initialization failed");
+                tracing::error!(%error, "asset search schema initialization failed");
                 std::process::exit(1);
             }
-            // Versioned Avro schemas for Soroban contract events. The same
-            // table is served by the orchestrator's Kafka Schema Registry
-            // adapter (infrastructure/orchestrator/).
             if let Err(error) = sqlx::raw_sql(include_str!(
                 "db/migrations/0005_contract_event_schemas.sql"
             ))
@@ -317,10 +328,33 @@ async fn main() {
         }
     }
 
+    // Persistent services (issues #46, #47): the Postgres pool, and the NATS bridge that feeds subscriptions (#45).
+    services::db_handle::init_from_env();
+    if let Ok(nats_url) = std::env::var("RWA_NATS_URL") {
+        if !nats_url.trim().is_empty() {
+            let bus = graphql::subscriptions::global_bus();
+            tokio::spawn(async move {
+                if let Err(error) = graphql::subscriptions::start_nats(&nats_url, bus).await {
+                    tracing::error!(error = ?error, "NATS bridge stopped");
+                }
+            });
+        }
+    }
+
     // Spawn the indexer; it owns its own clone of the shared state.
     let indexer = Indexer::new(state.clone());
     let indexer_shutdown = shutdown_rx.clone();
     tokio::spawn(async move { indexer.run(indexer_shutdown).await });
+
+    // Archive writer (issue #48): moves cold events to ARCHIVE_DIR hourly when configured.
+    let archive_state = state.clone();
+    let archive_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::archive_job::run(archive_state, archive_shutdown));
+
+    // Anomaly model drift check (issue #46): PSI gauge every six hours.
+    let drift_state = state.clone();
+    let drift_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::drift_job::run(drift_state, drift_shutdown));
 
     // Shadow indexer: independent RPC node + independent snapshot, diffed
     // against the primary snapshot every 60 seconds. Divergences are dumped

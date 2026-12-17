@@ -34,6 +34,8 @@ struct Config {
     price_mu: f64,
     price_sigma: f64,
     dividend_lambda: f64,
+    regime: String,
+    events: usize,
 }
 
 impl Default for Config {
@@ -48,6 +50,8 @@ impl Default for Config {
             price_mu: 3.4, // exp(3.4) ~= $30 median asset price
             price_sigma: 0.65,
             dividend_lambda: 90.0,
+            regime: "mixed".to_owned(),
+            events: 0,
         }
     }
 }
@@ -77,12 +81,17 @@ fn parse_args() -> Result<Config, String> {
             "--dividend-lambda" => {
                 config.dividend_lambda = value.parse().map_err(|_| "invalid --dividend-lambda")?
             }
+            "--regime" => config.regime = value,
+            "--events" => config.events = value.parse().map_err(|_| "invalid --events")?,
             "--help" | "-h" => return Err(usage()),
             other => return Err(format!("unknown option {other}\n\n{}", usage())),
         }
     }
     if config.assets == 0 || config.holders == 0 {
         return Err("--assets and --holders must be positive".to_owned());
+    }
+    if !matches!(config.regime.as_str(), "mixed" | "bull" | "bear" | "sideways") {
+        return Err("--regime must be mixed, bull, bear, or sideways".to_owned());
     }
     if !config
         .tenant
@@ -145,7 +154,13 @@ fn run(config: &Config) -> Result<(), String> {
         &assets_path,
         "asset_id,name,issuer,asset_type,jurisdiction,price_cents",
         (1..=config.assets).map(|id| {
-            let price = rng.log_normal(config.price_mu, config.price_sigma);
+            let bias = match config.regime.as_str() {
+                "bull" => 0.35,
+                "bear" => -0.35,
+                "sideways" => 0.0,
+                _ => match id % 3 { 0 => 0.35, 1 => -0.35, _ => 0.0 },
+            };
+            let price = rng.log_normal(config.price_mu + bias, config.price_sigma);
             let cents = (price * 100.0).round().clamp(1.0, 1e12) as u64;
             let kind = rng.choose(ASSET_TYPES);
             let jurisdiction = rng.choose(JURISDICTIONS);
@@ -203,6 +218,18 @@ fn run(config: &Config) -> Result<(), String> {
         dividends_path.display(),
     );
     fs::write(&seed_path, load).map_err(|e| format!("{}: {e}", seed_path.display()))?;
+
+    if config.events > 0 {
+        let events_path = config.out.join("soroban-events.ndjson");
+        let mut file = std::io::BufWriter::new(fs::File::create(&events_path)
+            .map_err(|e| format!("{}: {e}", events_path.display()))?);
+        for sequence in 1..=config.events {
+            let asset_id = 1 + rng.next_u64() as usize % config.assets;
+            writeln!(file, "{{\"id\":{sequence},\"type\":\"asset_transfer\",\"ledger\":{sequence},\"asset_id\":{asset_id},\"tenant\":\"{}\"}}", config.tenant)
+                .map_err(|e| e.to_string())?;
+        }
+        file.flush().map_err(|e| e.to_string())?;
+    }
 
     println!(
         "generated {} assets, {} holders, {} dividend schedules for tenant '{}' in {}",

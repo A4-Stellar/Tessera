@@ -30,6 +30,7 @@ use soroban_sdk::{
 pub const TOTAL_BPS: u32 = 10_000;
 /// Default rebalance trigger drift threshold (500 bps = 5.00%)
 pub const DEFAULT_DRIFT_THRESHOLD_BPS: u32 = 500;
+pub const DEFAULT_MAX_DRAWDOWN_BPS: u32 = 2_000;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -50,6 +51,7 @@ pub enum RebalancerError {
     SlippageExceeded = 13,
     Paused = 14,
     ArithmeticOverflow = 15,
+    DrawdownExceeded = 16,
 }
 
 /// Configuration for an individual asset in the multi-asset vault portfolio.
@@ -125,6 +127,9 @@ enum DataKey {
     Admin,
     Assets,
     ThresholdBps,
+    MaxDrawdownBps,
+    HighWaterNav,
+    Paused,
     Holding(Address),
 }
 
@@ -168,6 +173,11 @@ impl PortfolioRebalancerContract {
         env.storage()
             .instance()
             .set(&DataKey::ThresholdBps, &rebalance_threshold_bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxDrawdownBps, &DEFAULT_MAX_DRAWDOWN_BPS);
+        env.storage().instance().set(&DataKey::HighWaterNav, &0i128);
+        env.storage().instance().set(&DataKey::Paused, &false);
     }
 
     /// Retrieve configured asset allocations.
@@ -274,6 +284,45 @@ impl PortfolioRebalancerContract {
         report.rebalance_needed
     }
 
+    pub fn set_max_drawdown_bps(env: Env, admin: Address, max_drawdown_bps: u32) {
+        Self::require_admin(&env, &admin);
+        if max_drawdown_bps == 0 || max_drawdown_bps > TOTAL_BPS {
+            panic_with_error!(env, RebalancerError::InvalidThreshold);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxDrawdownBps, &max_drawdown_bps);
+    }
+
+    /// Update the high-water mark and automatically pause when NAV drawdown
+    /// breaches the configured limit.
+    pub fn check_drawdown(env: Env) -> bool {
+        let nav = Self::calculate_total_nav(env.clone());
+        let high_water: i128 = env.storage().instance().get(&DataKey::HighWaterNav).unwrap_or(0);
+        if nav >= high_water {
+            env.storage().instance().set(&DataKey::HighWaterNav, &nav);
+            return false;
+        }
+        if high_water == 0 {
+            return false;
+        }
+        let drawdown = (high_water - nav) * i128::from(TOTAL_BPS) / high_water;
+        let max: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxDrawdownBps)
+            .unwrap_or(DEFAULT_MAX_DRAWDOWN_BPS);
+        if drawdown > i128::from(max) {
+            env.storage().instance().set(&DataKey::Paused, &true);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    }
+
     /// Execute portfolio rebalancing across underlying assets.
     ///
     /// Invariants enforced:
@@ -286,6 +335,10 @@ impl PortfolioRebalancerContract {
         trades: Vec<TradeOrder>,
     ) {
         caller.require_auth();
+
+        if Self::check_drawdown(env.clone()) || Self::is_paused(env.clone()) {
+            panic_with_error!(env, RebalancerError::DrawdownExceeded);
+        }
 
         let report = Self::get_drift_report(env.clone());
         if !report.rebalance_needed {

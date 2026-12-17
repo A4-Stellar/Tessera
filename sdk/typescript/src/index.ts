@@ -1,7 +1,7 @@
 import { fetchWithDeprecationWarning } from "./deprecation";
 
 export * from "./mmr";
-export * from "./deprecation";
+export * from "./contracts";
 
 export class TesseraClient {
     constructor(private baseUrl: string) {}
@@ -22,6 +22,16 @@ export class TesseraClient {
         const query = account ? `?account=${encodeURIComponent(account)}` : "";
         const res = await fetchWithDeprecationWarning(`${this.baseUrl}/v1/proofs/mmr/${ledgerSeq}${query}`);
         if (!res.ok) throw new Error(`proof request failed: ${res.status}`);
+        return res.json();
+    }
+
+    async simulateAndExplain(tx: unknown): Promise<unknown> {
+        const res = await fetch(`${this.baseUrl}/v1/simulate`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ transaction: tx }),
+        });
+        if (!res.ok) throw new Error(`simulation failed: ${res.status}`);
         return res.json();
     }
 }

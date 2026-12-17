@@ -58,3 +58,15 @@ class TesseraPandasClient(TesseraClient):
         )
         frame["amount"] = to_i128_series(frame["amount"])
         return frame
+
+    async def iter_holders_dataframe(self, asset_id: int):
+        """Yield each holder page as a Pandas DataFrame backed by Arrow."""
+        async for holder in self.iter_holders(asset_id):
+            record = holder.model_dump(mode="python")
+            table = pa.Table.from_pylist([record])
+            yield table.to_pandas()
+
+    async def holders_table(self, asset_id: int) -> pa.Table:
+        """Collect all paginated holders into a zero-JSON Arrow table."""
+        records = [holder.model_dump(mode="python") async for holder in self.iter_holders(asset_id)]
+        return pa.Table.from_pylist(records)

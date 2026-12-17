@@ -124,3 +124,22 @@ spent `δ`, query count and seconds until refresh. `?api_key=<key>` (or
 The row-level `GET /v1/assets/:id/holders` list reproduces public on-chain
 balances. It is not an aggregate and is not covered by this guarantee. Only
 the `?view=aggregate` view and `/v1/stats` are.
+
+## Erasing a data subject without breaking the audit log
+
+Audit entries about a data subject store their personal fields sealed with AES-256-GCM under a per-subject data
+key (`subject_dek`). Each subject also has a commitment blinding value. Both are kept in the `erasure_keyring`
+table, wrapped under a KMS key-encryption key.
+
+A v2 audit leaf commits to `H(ciphertext || nonce || commitment)`, where `commitment = SHA-256(blinding || plaintext)`.
+The leaf never contains the plaintext.
+
+To erase a subject, the erasure service deletes that subject's keyring row. Afterwards:
+
+- the sealed fields can no longer be opened or checked against their commitments;
+- no leaf changes, so the MMR root and every inclusion proof computed before the erasure still verify.
+
+Verification of a record needs only its leaf hash and its proof, so verifiers never need personal data.
+
+Entries written before this scheme (`plaintext-legacy`) commit to a hash of the plaintext. They cannot be erased
+without rewriting the log, so the operator must review them under the retention policy.

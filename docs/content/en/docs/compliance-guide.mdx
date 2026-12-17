@@ -159,6 +159,37 @@ options and links each result to the contract setup it implies.
 
 <ExemptionChecker />
 
+## Reg S / Reg D lockup schedules & US-person geofencing
+
+For regulated primary distributions that separate **U.S. Reg D 506(c)** accredited
+investors from **offshore Reg S** investors, the compliance contract supports
+per-tranche `OfferingRule` policies configured via `set_offering_rule(admin, tranche_id, rule)`:
+
+- **`rule_type`** — `Unrestricted`, `RegD506c`, `RegS`, or `RegSAndRegD`
+- **`lockup_end_ledger`** — ledger sequence when primary lockup or Reg S seasoning expires (`0` = no lockup)
+- **`allowed_jurisdictions_bitmap`** — 64-bit allowlist mask (`0` = all non-blocked jurisdictions; bit `0` is `US`)
+- **`blocked_jurisdictions_bitmap`** — 64-bit denylist mask (takes precedence over `allowed_jurisdictions_bitmap`)
+
+### Asymmetric transfer matrix
+
+`check_offering_transfer(tranche_id, from, to)` enforces the following matrix at read time:
+
+| Regime | During lockup / seasoning (`ledger < lockup_end_ledger`) | After lockup / seasoning (`ledger >= lockup_end_ledger`) |
+|--------|----------------------------------------------------------|----------------------------------------------------------|
+| **`RegS`** | Offshore → Offshore allowed; **any transfer to a `US` credential is blocked** (dynamic US-person geofencing) | `US` residents may receive if permitted by jurisdiction bitmaps |
+| **`RegD506c`** | Primary distribution (`admin` → accredited) allowed; secondary transfers blocked | Secondary transfers require **both sender and receiver** accreditation attestations |
+| **`RegSAndRegD`** | Offshore → Offshore allowed; `US` recipients geofenced out | `US` participants (sender or receiver) must hold valid accreditation attestations |
+
+### Privacy-preserving ZK accreditation
+
+Accredited investor status is verified without exposing raw net-worth or income
+documents on-chain. `is_investor_accredited(investor)` accepts either:
+
+1. An unexpired aggregated Groth16 accreditation (`zk_aggregator.rs`), or
+2. A bound identity commitment verified against the deployed `ZkAccreditationContract`
+   (`zk_accreditation.rs`) via `set_zk_accreditation_contract` and
+   `bind_accreditation_commitment`.
+
 ## Putting it together
 
 The compliance contract is small, but it is the reason this platform can represent

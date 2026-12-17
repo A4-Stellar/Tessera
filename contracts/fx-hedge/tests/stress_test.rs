@@ -141,6 +141,30 @@ fn stress_test_30pct_spot_move_reduces_drawdown_by_more_than_60pct() {
 }
 
 #[test]
+fn forward_curve_handles_rate_inversion_during_fx_shock() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    let vaults = Address::generate(&env);
+    let pool_id = env.register(FxHedgePool, ());
+    let pool = FxHedgePoolClient::new(&env, &pool_id);
+    pool.initialize(&admin, &oracle);
+    pool.initialize_v2(&admin, &oracle, &vaults, &0);
+    let pair = symbol_short!("EURUSD");
+    let mut tenors = soroban_sdk::Vec::new(&env);
+    tenors.push_back(tessera_fx_hedge::ForwardTenor { days: 30, sovereign_spread_bps: 400 });
+    tenors.push_back(tessera_fx_hedge::ForwardTenor { days: 90, sovereign_spread_bps: 200 });
+    tenors.push_back(tessera_fx_hedge::ForwardTenor { days: 180, sovereign_spread_bps: -100 });
+    tenors.push_back(tessera_fx_hedge::ForwardTenor { days: 365, sovereign_spread_bps: -300 });
+    pool.publish_forward_curve(&oracle, &pair, &tenors);
+    let short = pool.interpolate_forward_rate(&pair, &10_000, &60);
+    let long = pool.interpolate_forward_rate(&pair, &10_000, &270);
+    assert!(short > 10_000);
+    assert!(long < 10_000);
+}
+
+#[test]
 fn stress_delta_math_is_stable_under_move_repricing() {
     // Pure-math fallback: does not require any cross-contract setup. Uses the
     // real integer Black-Scholes implementation exported by the contract.

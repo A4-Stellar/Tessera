@@ -3,9 +3,20 @@
 //! When underlying physical assets suffer capital losses, this module allocates
 //! losses across token tranches following a strict waterfall hierarchy.
 
-use soroban_sdk::{contract, contractimpl, Address, Env, Map, Symbol, Vec};
+use soroban_sdk::{contract, contractclient, contractimpl, contracttype, Address, Env, Map, Symbol, Vec};
+
+#[contractclient(name = "EmergencyLiquidationClient")]
+pub trait EmergencyLiquidation {
+    fn liquidate_shortfall(env: &Env, vault_id: Address, amount: u64) -> u64;
+}
+
+#[contractclient(name = "InsuranceBackstopClient")]
+pub trait InsuranceBackstop {
+    fn cover_shortfall(env: &Env, position_id: u64, amount: i128) -> i128;
+}
 
 /// Tranche priority levels
+#[contracttype]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TranchePriority {
@@ -15,6 +26,7 @@ pub enum TranchePriority {
 }
 
 /// Tranche state tracking
+#[contracttype]
 #[derive(Clone)]
 pub struct TrancheState {
     pub token_id: Address,
@@ -25,6 +37,7 @@ pub struct TrancheState {
 }
 
 /// Loss allocation event for audit trail
+#[contracttype]
 #[derive(Clone)]
 pub struct LossAllocationLog {
     pub timestamp: u64,
@@ -35,6 +48,13 @@ pub struct LossAllocationLog {
     pub equity_new_par: u64,
     pub mezzanine_new_par: u64,
     pub senior_new_par: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct BackstopConfig {
+    pub emergency_liquidation: Address,
+    pub insurance: Address,
 }
 
 #[contract]
@@ -92,6 +112,87 @@ impl LossWaterfallEngine {
 
         env.storage().persistent().set(&vault_id, &tranches);
         Ok(())
+    }
+
+    pub fn set_tranche_shares(
+        env: Env,
+        vault_id: Address,
+        priority: TranchePriority,
+        total_shares: u64,
+    ) -> Result<(), Symbol> {
+        let admin = env.invoker();
+        admin.require_auth();
+        let mut tranches: Map<TranchePriority, TrancheState> = env
+            .storage()
+            .persistent()
+            .get(&vault_id)
+            .ok_or(Symbol::new(&env, "vault_not_found"))?;
+        let mut tranche = tranches
+            .get(priority)
+            .ok_or(Symbol::new(&env, "tranche_not_found"))?;
+        tranche.total_shares = total_shares;
+        tranches.set(priority, tranche);
+        env.storage().persistent().set(&vault_id, &tranches);
+        Ok(())
+    }
+
+    pub fn configure_backstops(
+        env: Env,
+        vault_id: Address,
+        emergency_liquidation: Address,
+        insurance: Address,
+    ) {
+        let admin = env.invoker();
+        admin.require_auth();
+        let key = (Symbol::new(&env, "backstops"), vault_id);
+        env.storage().persistent().set(
+            &key,
+            &BackstopConfig {
+                emergency_liquidation,
+                insurance,
+            },
+        );
+    }
+
+    /// Apply tranche losses, then route any residual through emergency
+    /// liquidation and finally insurance. A temporary mutex prevents callback
+    /// re-entry while either external backstop is executing.
+    pub fn allocate_loss_with_backstops(
+        env: Env,
+        vault_id: Address,
+        total_loss_amount: u64,
+    ) -> Result<LossAllocationLog, Symbol> {
+        let guard = (Symbol::new(&env, "loss_guard"), vault_id.clone());
+        if env.storage().temporary().has(&guard) {
+            return Err(Symbol::new(&env, "reentrant_call"));
+        }
+        env.storage().temporary().set(&guard, &true);
+        let log = Self::allocate_loss(env.clone(), vault_id.clone(), total_loss_amount)?;
+        let absorbed = log
+            .equity_loss
+            .saturating_add(log.mezzanine_loss)
+            .saturating_add(log.senior_loss);
+        let mut residual = total_loss_amount.saturating_sub(absorbed);
+        if residual > 0 {
+            let key = (Symbol::new(&env, "backstops"), vault_id.clone());
+            let config: BackstopConfig = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .ok_or(Symbol::new(&env, "backstops_missing"))?;
+            let liquidated = EmergencyLiquidationClient::new(
+                &env,
+                &config.emergency_liquidation,
+            )
+            .liquidate_shortfall(&vault_id, &residual);
+            residual = residual.saturating_sub(liquidated);
+            if residual > 0 {
+                InsuranceBackstopClient::new(&env, &config.insurance)
+                    .cover_shortfall(&0, &(residual as i128));
+            }
+        }
+        env.storage().temporary().remove(&guard);
+        Ok(log)
     }
 
     /// Allocate capital loss across tranches following waterfall hierarchy

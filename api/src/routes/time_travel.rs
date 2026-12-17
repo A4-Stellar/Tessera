@@ -239,3 +239,22 @@ mod tests {
         assert!(holders_at(&events(), "TOKEN", "100", 5).is_empty());
     }
 }
+
+/// Events needed to rebuild holders at `at_ledger`: archived transfer partitions (when `ARCHIVE_DIR` is set) merged
+/// with the in-memory snapshot, deduplicated by event id (issue #48).
+pub fn events_through(
+    snapshot: &[Event],
+    token_contract: &str,
+    at_ledger: u32,
+) -> Result<Vec<Event>, crate::indexer::archive_store::ArchiveError> {
+    use std::collections::HashSet;
+    use crate::indexer::archive_store::ArchiveStore;
+
+    let mut events = match ArchiveStore::from_env() {
+        Some(store) => store.load_events(Some(token_contract), Some(at_ledger), Some("transfer"))?,
+        None => Vec::new(),
+    };
+    let seen: HashSet<u64> = events.iter().map(|e| e.id).collect();
+    events.extend(snapshot.iter().filter(|e| !seen.contains(&e.id)).cloned());
+    Ok(events)
+}

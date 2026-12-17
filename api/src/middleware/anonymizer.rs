@@ -48,12 +48,48 @@ const SENSITIVE_KEYS: &[&str] = &[
     "postal_address",
     "kyc_data",
     "ip_address",
+    "holder_address",
 ];
 
-/// Stable pseudonym for `value`: `anon:` + first 16 hex chars of SHA-256.
+fn hmac_sha256(key: &[u8], value: &[u8]) -> [u8; 32] {
+    let mut block = [0x36u8; 64];
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    for index in 0..64 {
+        block[index] ^= key_block[index];
+        key_block[index] ^= 0x5cu8;
+    }
+    let mut inner = Sha256::new();
+    inner.update(block);
+    inner.update(value);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(key_block);
+    outer.update(inner);
+    outer.finalize().into()
+}
+
+fn tenant_key() -> Vec<u8> {
+    let epoch = std::env::var("RWA_ANONYMIZER_EPOCH").unwrap_or_else(|_| "v1".into());
+    let secret = std::env::var("RWA_ANONYMIZER_HMAC_KEY")
+        .unwrap_or_else(|_| "local-development-key-change-me".into());
+    format!("{epoch}:{secret}").into_bytes()
+}
+
+/// Stable, keyed format-preserving pseudonym: `anon_<12 hex>`.
+pub fn pseudonymize_for_tenant(value: &str) -> String {
+    let digest = hmac_sha256(&tenant_key(), value.as_bytes());
+    format!("anon_{}", hex::encode(&digest[..6]))
+}
+
+/// Backward-compatible deterministic pseudonym for local callers.
 pub fn pseudonymize(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    format!("anon:{}", hex::encode(&digest[..8]))
+    pseudonymize_for_tenant(value)
 }
 
 /// Anonymize every sensitive field in `value`, recursively.
@@ -175,7 +211,7 @@ mod tests {
     fn pseudonyms_are_stable_and_distinct() {
         assert_eq!(pseudonymize("a@b.co"), pseudonymize("a@b.co"));
         assert_ne!(pseudonymize("a@b.co"), pseudonymize("c@d.co"));
-        assert!(pseudonymize("x").starts_with("anon:"));
+        assert!(pseudonymize("x").starts_with("anon_"));
     }
 
     #[test]
@@ -206,6 +242,6 @@ mod tests {
         assert_eq!(declared, body.len());
         let text = std::str::from_utf8(&body).unwrap();
         assert!(!text.contains("alice@example.com"), "{text}");
-        assert!(text.contains("anon:"));
+        assert!(text.contains("anon_"));
     }
 }

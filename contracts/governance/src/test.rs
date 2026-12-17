@@ -568,3 +568,218 @@ mod ve_tests {
         );
     }
 }
+
+// ========================================================================== //
+// Hybrid Post-Quantum Governance Auth Tests (Issue #540)
+// ========================================================================== //
+
+mod pq_governance_tests {
+    use ed25519_dalek::{Signer, SigningKey};
+    use soroban_sdk::{testutils::Ledger as _, Bytes, BytesN};
+    use tessera_common::post_quantum::{
+        self, HybridPqProof, MlDsaOracleAttestation, SecurityLevel, VerificationMode,
+        ML_DSA_L2_PK_BYTES, ML_DSA_L2_SIG_BYTES,
+    };
+
+    use super::*;
+
+    fn sign_ed25519(env: &Env, sk: &SigningKey, msg: &Bytes) -> BytesN<64> {
+        let mut raw = std::vec![0u8; msg.len() as usize];
+        msg.copy_into_slice(&mut raw);
+        let sig = sk.sign(&raw);
+        BytesN::from_array(env, &sig.to_bytes())
+    }
+
+    fn build_hybrid_proof(
+        env: &Env,
+        member_sk: &SigningKey,
+        oracle_sk: &SigningKey,
+        key_hash: &BytesN<32>,
+        level: SecurityLevel,
+        tx_hash: &BytesN<32>,
+        nonce: u64,
+        expiry_ledger: u32,
+    ) -> HybridPqProof {
+        let classical_msg =
+            post_quantum::classical_signing_payload(env, key_hash, tx_hash, nonce, expiry_ledger);
+        let ed25519_signature = sign_ed25519(env, member_sk, &classical_msg);
+
+        let mut attestation = MlDsaOracleAttestation {
+            key_hash: key_hash.clone(),
+            level,
+            tx_hash: tx_hash.clone(),
+            nonce,
+            expiry_ledger,
+            oracle_signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let attest_msg = post_quantum::oracle_attestation_payload(env, &attestation);
+        attestation.oracle_signature = sign_ed25519(env, oracle_sk, &attest_msg);
+
+        HybridPqProof {
+            ed25519_signature,
+            attestation,
+        }
+    }
+
+    #[test]
+    fn hybrid_pq_governance_approval_replay_expiry_split_storage_and_budget() {
+        let s = setup();
+        s.env.mock_all_auths();
+        s.env.ledger().set_sequence_number(100);
+
+        let oracle_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let oracle_pk = BytesN::from_array(&s.env, &oracle_sk.verifying_key().to_bytes());
+        s.gov.configure_pq_oracle(
+            &s.members[0],
+            &oracle_pk,
+            &VerificationMode::HybridOracleAttestation,
+        );
+
+        // Register board member 0 and member 1 PQ keys (indexed by SHA-256(pk)).
+        let m0_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let m0_pk = BytesN::from_array(&s.env, &m0_sk.verifying_key().to_bytes());
+        let mut m0_ml_pk = Bytes::new(&s.env);
+        for _ in 0..ML_DSA_L2_PK_BYTES {
+            m0_ml_pk.push_back(0xA1);
+        }
+        let m0_key_hash =
+            s.gov
+                .register_member_pq_key(&s.members[0], &m0_pk, &m0_ml_pk, &SecurityLevel::L2);
+
+        let m1_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let m1_pk = BytesN::from_array(&s.env, &m1_sk.verifying_key().to_bytes());
+        let mut m1_ml_pk = Bytes::new(&s.env);
+        for _ in 0..ML_DSA_L2_PK_BYTES {
+            m1_ml_pk.push_back(0xB2);
+        }
+        let m1_key_hash =
+            s.gov
+                .register_member_pq_key(&s.members[1], &m1_pk, &m1_ml_pk, &SecurityLevel::L2);
+
+        // Propose a governance resolution.
+        let payload = set_fee_payload(&s, 42);
+        let action_hash = hash(&s.env, &payload);
+        let res_id = s
+            .gov
+            .propose_resolution(&s.members[0], &action_hash, &payload, &500);
+
+        // Store full ML-DSA L2 signature in split persistent storage (2 chunks).
+        let mut chunk0 = Bytes::new(&s.env);
+        for _ in 0..2000 {
+            chunk0.push_back(0xC0);
+        }
+        let mut chunk1 = Bytes::new(&s.env);
+        for _ in 0..(ML_DSA_L2_SIG_BYTES - 2000) {
+            chunk1.push_back(0xC1);
+        }
+        s.gov.store_pq_signature_chunk(
+            &s.members[0],
+            &action_hash,
+            &m0_key_hash,
+            &SecurityLevel::L2,
+            &0,
+            &2,
+            &chunk0,
+        );
+        let meta = s.gov.store_pq_signature_chunk(
+            &s.members[0],
+            &action_hash,
+            &m0_key_hash,
+            &SecurityLevel::L2,
+            &1,
+            &2,
+            &chunk1,
+        );
+        assert_eq!(meta.total_bytes, ML_DSA_L2_SIG_BYTES);
+
+        // Expired attestation is rejected.
+        let expired_proof = build_hybrid_proof(
+            &s.env,
+            &m0_sk,
+            &oracle_sk,
+            &m0_key_hash,
+            SecurityLevel::L2,
+            &action_hash,
+            1,
+            99, // ledger is 100
+        );
+        assert_eq!(
+            s.gov
+                .try_approve_resolution_pq(&s.members[0], &res_id, &action_hash, &expired_proof),
+            Err(Ok(Error::PqAttestationExpired.into()))
+        );
+
+        // Profile CPU and memory cost of hybrid PQ approval.
+        let proof0 = build_hybrid_proof(
+            &s.env,
+            &m0_sk,
+            &oracle_sk,
+            &m0_key_hash,
+            SecurityLevel::L2,
+            &action_hash,
+            1,
+            200,
+        );
+        s.env.cost_estimate().budget().reset_unlimited();
+        let executed0 =
+            s.gov
+                .approve_resolution_pq(&s.members[0], &res_id, &action_hash, &proof0);
+        let cpu_cost = s.env.cost_estimate().budget().cpu_instruction_cost();
+        let mem_cost = s.env.cost_estimate().budget().memory_bytes_cost();
+        assert!(!executed0);
+        assert!(
+            cpu_cost < 10_000_000,
+            "hybrid PQ governance approval used {cpu_cost} CPU (expected << 100M)"
+        );
+        assert!(
+            mem_cost < 5_000_000,
+            "hybrid PQ governance approval used {mem_cost} mem bytes"
+        );
+
+        // Replay of the exact same (key_hash, nonce) is rejected.
+        assert_eq!(
+            s.gov
+                .try_approve_resolution_pq(&s.members[0], &res_id, &action_hash, &proof0),
+            Err(Ok(Error::PqReplayDetected.into()))
+        );
+
+        // Second board member reaches 2-of-3 threshold and executes payload.
+        let proof1 = build_hybrid_proof(
+            &s.env,
+            &m1_sk,
+            &oracle_sk,
+            &m1_key_hash,
+            SecurityLevel::L2,
+            &action_hash,
+            1,
+            200,
+        );
+        let executed1 =
+            s.gov
+                .approve_resolution_pq(&s.members[1], &res_id, &action_hash, &proof1);
+        assert!(executed1);
+        assert_eq!(FeeContractClient::new(&s.env, &s.fee_contract).fee(), 42);
+
+        // Migration toggle to NativeHostFunction cleanly reports unavailable until host exposes ml_dsa_verify.
+        s.gov
+            .set_pq_verification_mode(&s.members[0], &VerificationMode::NativeHostFunction);
+        let res_id2 = s
+            .gov
+            .propose_resolution(&s.members[0], &action_hash, &payload, &500);
+        let proof2 = build_hybrid_proof(
+            &s.env,
+            &m0_sk,
+            &oracle_sk,
+            &m0_key_hash,
+            SecurityLevel::L2,
+            &action_hash,
+            2,
+            200,
+        );
+        assert_eq!(
+            s.gov
+                .try_approve_resolution_pq(&s.members[0], &res_id2, &action_hash, &proof2),
+            Err(Ok(Error::PqNativeVerifyUnavailable.into()))
+        );
+    }
+}

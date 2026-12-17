@@ -135,12 +135,45 @@ fn verify_hs256_jwt(token: &str, secret: &[u8]) -> bool {
     if !String::from_utf8_lossy(&header_bytes).contains("HS256") {
         return false;
     }
-    let Some(signature_bytes) = base64url_decode(signature) else {
-        return false;
-    };
-    let expected = hmac_sha256(secret, format!("{header}.{payload}").as_bytes());
-    if signature_bytes.len() != expected.len() || !constant_eq(&expected, &signature_bytes) {
-        return false;
+
+    // 4. Collect Contract Events from Event Store / Snapshot
+    let snapshot = state.snapshot();
+    // Live events from the snapshot, then archived events for the same range (issue #48).
+    let mut events: Vec<crate::models::Event> = snapshot
+        .events
+        .iter()
+        .filter(|e| e.contract == query.contract_id && e.ledger >= query.from_ledger && e.ledger <= query.to_ledger)
+        .cloned()
+        .collect();
+    if let Some(store) = crate::indexer::archive_store::ArchiveStore::from_env() {
+        let archived = store
+            .load_events(Some(&query.contract_id), Some(query.to_ledger), None)
+            .map_err(|e| ApiError::Unavailable(format!("archive read failed: {e:?}")))?;
+        let seen: std::collections::HashSet<u64> = events.iter().map(|e| e.id).collect();
+        events.extend(
+            archived
+                .into_iter()
+                .filter(|e| e.ledger >= query.from_ledger && e.ledger <= query.to_ledger && !seen.contains(&e.id)),
+        );
+    }
+
+    // 5. In-Memory State Machine Reconstruction
+    let hasher = Arc::new(CanonicalSha256Hasher);
+    let mut initial_entries = StateEntries::new();
+    let initial_hash = hasher.hash_state(&initial_entries);
+
+    let mut reconstructor = StateReconstructor::new(
+        query.from_ledger,
+        initial_entries.clone(),
+        initial_hash,
+        hasher.clone(),
+    )
+    .map_err(|e| ApiError::Internal(format!("failed to initialize reconstructor: {e}")))?;
+
+    // Group events by ledger
+    let mut events_by_ledger: BTreeMap<u32, Vec<crate::models::Event>> = BTreeMap::new();
+    for ev in events.iter() {
+        events_by_ledger.entry(ev.ledger).or_default().push(ev.clone());
     }
     let Some(payload_bytes) = base64url_decode(payload) else {
         return false;
@@ -166,28 +199,17 @@ fn verify_hs256_jwt(token: &str, secret: &[u8]) -> bool {
             .is_some_and(|sub| sub == "admin")
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        key_block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_key = [0x36u8; 64];
-    let mut outer_key = [0x5cu8; 64];
-    for index in 0..64 {
-        inner_key[index] ^= key_block[index];
-        outer_key[index] ^= key_block[index];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_key);
-    inner.update(data);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_key);
-    outer.update(inner);
-    outer.finalize().into()
-}
+    let mut current_entries = initial_entries;
+    let mut total_replayed = 0;
+
+    for seq in query.from_ledger + 1..=query.to_ledger {
+        let mut changes = Vec::new();
+        if let Some(ledger_events) = events_by_ledger.get(&seq) {
+            for ev in ledger_events {
+                total_replayed += 1;
+                let key = ev.event_type.as_bytes().to_vec();
+                let old_val = current_entries.get(&key).cloned();
+                let new_val = Some(ev.data.to_string().into_bytes());
 
 fn constant_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {

@@ -8,7 +8,9 @@
     "build": "tsc",
     "test": "vitest run"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.0.0"
+  },
   "devDependencies": {
     "typescript": "^5.0.0",
     "vitest": "^0.30.0"
