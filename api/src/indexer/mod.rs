@@ -18,6 +18,7 @@
 )]
 pub mod archive;
 pub mod manifest;
+pub mod partition_codec;
 pub mod cloudflare_invalidator;
 pub mod diagnostics;
 pub mod dlq;
