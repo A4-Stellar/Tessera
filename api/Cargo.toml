@@ -38,6 +38,7 @@ etcd-client = "0.20"
 utoipa = { version = "6.0.0", features = ["axum_extras", "chrono"] }
 utoipa-swagger-ui = { version = "10.0.1", features = ["axum"] }
 sha2 = "0.10"
+base64 = "0.22"
 hex = "0.4"
 regex = "1.10"
 ark-bn254 = "0.4"
@@ -75,6 +76,14 @@ harness = false
 
 [[bench]]
 name = "proof_verification"
+harness = false
+
+[[bench]]
+name = "api_pipeline"
+harness = false
+
+[[bench]]
+name = "rocksdb_history"
 harness = false
 
 [[bin]]

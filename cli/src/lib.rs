@@ -1,7 +1,10 @@
-pub mod dev;
+mod deploy;
 mod error;
 mod generator;
 mod options;
+mod upgrade_check;
+mod verify;
+pub mod dev;
 mod sandbox;
 
 use std::io::{BufRead, Write};
@@ -12,8 +15,9 @@ use clap::{Parser, Subcommand};
 pub use error::CliError;
 pub use generator::{generate_project, validate_project_name, ProjectConfig};
 pub use options::{
-    resolve_choices, AssetType, ComplianceModel, DevArgs, DividendStrategy, InitArgs,
+    resolve_choices, AssetType, ComplianceModel, DeployArgs, DevArgs, DividendStrategy, InitArgs,
     ProjectChoices, SandboxArgs, SandboxCommand, SandboxStartArgs, SandboxStopArgs,
+    UpgradeCheckArgs, VerifyArgs,
 };
 
 #[derive(Debug, Parser)]
@@ -31,6 +35,12 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Init(InitArgs),
+    /// Compare a live contract with the local storage schema and WASM budget.
+    UpgradeCheck(UpgradeCheckArgs),
+    /// Run local verification checks and emit JSON/SARIF.
+    Verify(VerifyArgs),
+    /// Prepare a threshold-signed contract deployment.
+    Deploy(DeployArgs),
     /// Start and stop the isolated regulatory sandbox (issue #468).
     Sandbox(SandboxArgs),
     /// Start the local development environment.
@@ -53,6 +63,9 @@ pub fn run_cli<C: BufRead, W: Write>(
 ) -> Result<(), CliError> {
     match cli.command {
         Command::Init(args) => run_init(args, input, output),
+        Command::UpgradeCheck(args) => upgrade_check::run(&args, output),
+        Command::Verify(args) => verify::run(&args, output),
+        Command::Deploy(args) => deploy::run(&args, input, output),
         Command::Sandbox(args) => match args.command {
             SandboxCommand::Start(start_args) => sandbox::start(&start_args, output),
             SandboxCommand::Stop(stop_args) => sandbox::stop(&stop_args, output),

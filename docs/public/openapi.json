@@ -87,7 +87,8 @@
     "/v1/admin/cap-table/import-edgar": {"post": {"summary": "Import EDGAR data", "operationId": "importV1Edgar", "responses": {"200": {"description": "Import reconciled"}}}},
     "/v1/admin/cap-table/reports/sign": {"post": {"summary": "Sign cap-table report", "operationId": "signV1CapTableReport", "responses": {"200": {"description": "Signed report"}}}},
     "/v1/admin/privacy/budget": {"get": {"summary": "Differential privacy budget", "operationId": "getV1PrivacyBudget", "responses": {"200": {"description": "Budget report"}}}},
-    "/v1/admin/forensics/replay": {"get": {"summary": "Replay contract events for audit forensics", "operationId": "replayV1Forensics", "tags": ["Forensics"], "parameters": [{"name": "from_ledger", "in": "query", "required": true, "schema": {"type": "integer"}}, {"name": "to_ledger", "in": "query", "required": true, "schema": {"type": "integer"}}, {"name": "contract_id", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "dry_run", "in": "query", "required": false, "schema": {"type": "boolean"}}], "responses": {"200": {"description": "Forensic replay report", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ForensicsReport"}}}}, "400": {"description": "Invalid request"}, "401": {"description": "Admin authorization required"}, "429": {"description": "Replay rate limited"}}}},
+    "/v1/admin/forensics/replay": {"post": {"summary": "Replay contract events for audit forensics", "operationId": "replayV1Forensics", "tags": ["Forensics"], "parameters": [{"name": "from_ledger", "in": "query", "required": true, "schema": {"type": "integer"}}, {"name": "to_ledger", "in": "query", "required": true, "schema": {"type": "integer"}}, {"name": "contract_id", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "dry_run", "in": "query", "required": false, "schema": {"type": "boolean"}}], "responses": {"200": {"description": "Forensic replay report", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ForensicsReport"}}}}, "400": {"description": "Invalid request"}, "401": {"description": "Admin authorization required"}, "429": {"description": "Replay rate limited"}}}},
+    "/v1/admin/privacy/erase/{subject_id}": {"post": {"summary": "Erase subject encryption keys", "operationId": "eraseV1PrivacySubject", "tags": ["Privacy"], "parameters": [{"name": "subject_id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Erasure result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EraseResponse"}}}}, "400": {"description": "Invalid subject id"}, "401": {"description": "Admin authorization required"}, "503": {"description": "Durable erasure store unavailable"}}}},
     "/v1/admin/slo/report": {"get": {"summary": "SLO report", "operationId": "getV1SloReport", "responses": {"200": {"description": "SLO report"}}, "post": {"summary": "Evaluate SLO report", "operationId": "postV1SloReport", "responses": {"200": {"description": "SLO report"}}}},
     "/v1/admin/health/shadow": {"get": {"summary": "Shadow indexer health", "operationId": "getV1ShadowHealth", "responses": {"200": {"description": "Shadow health"}}}},
     "/v1/meta/versions": {"get": {"summary": "API version catalogue", "operationId": "getV1Versions", "responses": {"200": {"description": "Version catalogue"}}}},
@@ -736,6 +737,14 @@
           "generated_at_utc": {"type": "string"},
           "platform_signature": {"type": ["string", "null"]},
           "ipfs_cid": {"type": ["string", "null"]}
+        }
+      },
+      "EraseResponse": {
+        "type": "object",
+        "required": ["subject_id", "shredded"],
+        "properties": {
+          "subject_id": {"type": "string"},
+          "shredded": {"type": "boolean"}
         }
       },
       "Asset": {

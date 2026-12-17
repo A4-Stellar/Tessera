@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod audit;
+pub mod batch_compliance;
 pub mod bridge;
 pub mod cap_table_import;
 pub mod compliance;
@@ -16,14 +17,10 @@ pub mod meta;
 pub mod portfolio;
 pub mod privacy;
 pub mod proofs;
-/// Regulatory sandbox lifecycle (issue #468).
-pub mod sandbox;
-#[expect(
-    dead_code,
-    reason = "The search placeholder is not part of the active API router."
-)]
 pub mod search;
 pub mod security;
+pub mod privacy;
+pub mod subscription_token;
 pub mod sep24;
 pub mod sep30;
 #[expect(
@@ -91,6 +88,7 @@ pub enum ApiError {
     Conflict(String),
     Gone(String),
     Unavailable(String),
+    TooManyRequests(String),
 }
 
 impl IntoResponse for ApiError {
@@ -105,6 +103,7 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(msg) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", msg)
             }
+            ApiError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg),
         };
         (
             status,
@@ -172,6 +171,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(events::list))
         .route("/rsocket", get(crate::rsocket::handler))
         .route("/assets", get(assets::list))
+        .route("/search", get(search::search_handler))
         .route("/assets/:id", get(assets::detail))
         .route("/assets/:id/da-proof", get(da::da_proof))
         .route("/assets/:id/events", get(assets::events))
@@ -181,6 +181,11 @@ pub fn router(state: AppState) -> Router {
             get(assets::concentration_analytics),
         )
         .route("/assets/:id/holders", get(holders::list_or_aggregate))
+        .route("/assets/:id/state", get(time_travel::state_at_ledger))
+        .route(
+            "/compliance/batch-check",
+            axum::routing::post(batch_compliance::batch_check),
+        )
         .route("/assets/:id/compliance", get(compliance::summary))
         // Issue #478: board-approved transfers awaiting co-signers.
         .route(
@@ -215,6 +220,13 @@ pub fn router(state: AppState) -> Router {
         .route("/proofs/mmr", get(proofs::root))
         .route("/proofs/mmr/:ledger_seq", get(proofs::proof))
         .route("/audit/anchor", axum::routing::post(audit::publish_anchor))
+        // Body-caching layer (L1 DashMap + L2 Redis, single-flight,
+        // stale-while-revalidate). Inner to `cache_headers` so ETag/304
+        // handling stays cheap and conditional requests never populate it.
+        .layer(middleware::from_fn_with_state(
+            state.response_cache.clone(),
+            crate::cache::response_cache_middleware,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), cache_headers));
 
     let app = Router::new()
@@ -259,6 +271,11 @@ pub fn router(state: AppState) -> Router {
             "/v1/assets/:id/proofs/verify",
             axum::routing::post(proofs::verify),
         )
+        .route(
+            "/v1/simulate",
+            axum::routing::post(simulate::simulate_handler),
+        )
+        .route("/openapi.json", get(openapi))
         .nest("/v1", data_routes)
         // Issue #478: relay a board member's signed `co_sign` transaction.
         .route(
@@ -291,6 +308,21 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(sep24::submit_kyc),
         )
         .route("/v1/admin/dlq/retry", axum::routing::post(dlq::retry))
+        // Issue #47: GDPR cryptographic erasure.
+        .route(
+            "/v1/admin/privacy/erase/:subject_id",
+            axum::routing::post(privacy::erase),
+        )
+        // Issue #45: subscription bearer tokens.
+        .route(
+            "/v1/admin/subscriptions/token",
+            axum::routing::post(subscription_token::issue),
+        )
+        // Issue #46: admin labels on anomaly alerts.
+        .route(
+            "/v1/admin/security/anomalies/:id/feedback",
+            axum::routing::post(security::feedback),
+        )
         // Issue #475: other-chain watchers report packet sends/receipts.
         .route(
             "/v1/admin/bridge/observations",
@@ -310,7 +342,7 @@ pub fn router(state: AppState) -> Router {
         // Independent state reconstruction for audit forensics.
         .route(
             "/v1/admin/forensics/replay",
-            get(forensics::replay_forensics),
+            get(forensics::replay_forensics).post(forensics::replay_forensics),
         )
         // Issue #471: SLO alerting with multi-window burn rate and error budget report.
         .route(
@@ -459,6 +491,18 @@ async fn track_request_metrics(req: Request<Body>, next: Next) -> Response {
 /// derived from `last_indexed_ledger`: two requests against the same indexed
 /// ledger are guaranteed to have identical bodies.
 async fn cache_headers(State(state): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    if req.uri().path() == "/v1/search" {
+        let mut response = next.run(req).await;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("X-Tenant-ID"),
+        );
+        return response;
+    }
     let ledger = state.last_indexed_ledger();
     let etag = format!("\"ledger-{ledger}\"");
 
@@ -509,13 +553,18 @@ async fn index() -> Json<serde_json::Value> {
             "GET /v1/stats",
             "GET /v1/events",
             "GET /v1/assets",
+            "GET /v1/search",
             "GET /v1/assets/:id",
             "POST /v1/assets/:id/proofs/verify",
+            "POST /v1/simulate",
             "GET /v1/assets/:id/da-proof",
             "GET /v1/assets/:id/events",
             "GET /v1/assets/:id/metrics/analytics",
             "GET /v1/assets/:id/analytics",
             "GET /v1/assets/:id/holders",
+            "GET /v1/assets/:id/holders?at_ledger=N",
+            "GET /v1/assets/:id/state?at_ledger=N",
+            "POST /v1/compliance/batch-check",
             "GET /v1/assets/:id/holders?view=aggregate",
             "GET /v1/assets/:id/compliance",
             "GET /v1/assets/:id/pending-transfers",
@@ -538,6 +587,7 @@ async fn index() -> Json<serde_json::Value> {
             "GET /v1/proofs/mmr/:ledger_seq?account=:address",
             "GET /v1/admin/privacy/budget",
             "GET /v1/admin/forensics/replay",
+            "POST /v1/admin/forensics/replay",
             "POST /v1/admin/slo/report",
             "GET /v1/admin/slo/report",
             "POST /sandbox/reset",
@@ -554,6 +604,13 @@ async fn index() -> Json<serde_json::Value> {
         ],
         "docs": "https://github.com/A4-Stellar/Tessera"
     }))
+}
+
+/// Machine-readable OpenAPI description of the simulation endpoint. The full
+/// API spec lives in `docs/public/openapi.json`; exposing the utoipa-generated
+/// subset here keeps the mounted route discoverable by API clients and fuzzers.
+async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+    Json(<simulate::SimulateApiDoc as utoipa::OpenApi>::openapi())
 }
 
 /// Machine-readable version endpoint.

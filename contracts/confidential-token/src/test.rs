@@ -702,3 +702,291 @@ fn one_shot_transfer_cost() {
     });
     std::println!("confidential_transfer (one-shot): {cpu} CPU instructions");
 }
+
+#[test]
+fn auditor_key_validation_and_unconfigured_rejection() {
+    let mut s = Setup::new();
+    let alice = s.investor("US");
+    let bob = s.investor("GB");
+    let balance = s.funded(&alice, 1_000);
+
+    let seed = BytesN::from_array(&s.env, &[0x42; 32]);
+    let (auditor_pk, _shares) = prover::split_auditor_secret(&s.env, 2, 3, &seed);
+
+    // Threshold < 2 must be rejected so no single regulator can decrypt alone.
+    assert_eq!(
+        s.token.try_set_auditor_key(&s.admin, &auditor_pk, &1, &3),
+        Err(Ok(err(Error::InvalidAuditorKey)))
+    );
+    // Threshold > total_shares must be rejected.
+    assert_eq!(
+        s.token.try_set_auditor_key(&s.admin, &auditor_pk, &4, &3),
+        Err(Ok(err(Error::InvalidAuditorKey)))
+    );
+
+    // Auditable transfer before auditor key is configured must fail.
+    let (c, proof, amount_open, _) = s.build_transfer(&alice, &bob, &balance, 250);
+    let ctx = s.token.transfer_context(&alice, &bob);
+    let payload = prover::prove_audit_equality(
+        &s.env,
+        &auditor_pk,
+        &pedersen::fr_u64(&s.env, amount_open.value),
+        &amount_open.blinding,
+        &c,
+        &ctx,
+        OptionalStealthOutput::None,
+        Bytes::from_slice(&s.env, b"audit-memo"),
+        &BytesN::from_array(&s.env, &[0x77; 32]),
+    );
+    assert_eq!(
+        s.token.try_auditable_confidential_transfer(
+            &alice,
+            &bob,
+            &c,
+            &proof,
+            &payload,
+            &memo(&s.env)
+        ),
+        Err(Ok(err(Error::AuditorNotConfigured)))
+    );
+}
+
+#[test]
+fn auditable_transfer_and_threshold_decryption_roundtrip() {
+    let mut s = Setup::new();
+    let alice = s.investor("US");
+    let bob = s.investor("GB");
+    let balance = s.funded(&alice, 1_000);
+
+    // Generate 2-of-3 regulator threshold view key shares.
+    let dkg_seed = BytesN::from_array(&s.env, &[0xAA; 32]);
+    let (auditor_pk, shares) = prover::split_auditor_secret(&s.env, 2, 3, &dkg_seed);
+    s.token.set_auditor_key(&s.admin, &auditor_pk, &2, &3);
+
+    let cfg = s.token.auditor_config().unwrap();
+    assert_eq!(cfg.public_key, auditor_pk);
+    assert_eq!(cfg.threshold, 2);
+    assert_eq!(cfg.total_shares, 3);
+
+    // Register Bob's stealth meta-address.
+    let bls = s.env.crypto().bls12_381();
+    let g = pedersen::value_base(&s.env);
+    let scan_pk = bls.g1_mul(&g, &pedersen::fr_u64(&s.env, 12345)).to_bytes();
+    let spend_pk = bls.g1_mul(&g, &pedersen::fr_u64(&s.env, 67890)).to_bytes();
+    s.token.register_stealth_address(&bob, &scan_pk, &spend_pk);
+    let meta = s.token.stealth_meta_address(&bob).unwrap();
+    let stealth_out = prover::derive_stealth_output(&s.env, &meta, &pedersen::fr_u64(&s.env, 999));
+
+    // Transfer 325 from Alice to Bob with ElGamal audit ciphertext + Chaum-Pedersen equality proof.
+    let (c, proof, amount_open, alice_after) = s.build_transfer(&alice, &bob, &balance, 325);
+    let ctx = s.token.transfer_context(&alice, &bob);
+    let payload = prover::prove_audit_equality(
+        &s.env,
+        &auditor_pk,
+        &pedersen::fr_u64(&s.env, amount_open.value),
+        &amount_open.blinding,
+        &c,
+        &ctx,
+        OptionalStealthOutput::Some(stealth_out),
+        Bytes::from_slice(&s.env, b"enc-tax-memo"),
+        &BytesN::from_array(&s.env, &[0x55; 32]),
+    );
+
+    s.token.auditable_confidential_transfer(
+        &alice,
+        &bob,
+        &c,
+        &proof,
+        &payload,
+        &memo(&s.env),
+    );
+
+    assert_eq!(s.token.available_balance(&alice), s.commit(&alice_after));
+    assert_eq!(s.token.pending_balance(&bob), s.commit(&amount_open));
+
+    // Threshold-decrypt the transfer ciphertext using any 2-of-3 regulator subsets.
+    let s1 = shares.get_unchecked(0);
+    let s2 = shares.get_unchecked(1);
+    let s3 = shares.get_unchecked(2);
+
+    let p1 = prover::partial_decrypt(&s.env, &s1, &payload.ciphertext);
+    let p2 = prover::partial_decrypt(&s.env, &s2, &payload.ciphertext);
+    let p3 = prover::partial_decrypt(&s.env, &s3, &payload.ciphertext);
+
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &payload.ciphertext, &[p1.clone(), p2.clone()], 1_000),
+        Some(325)
+    );
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &payload.ciphertext, &[p2.clone(), p3.clone()], 1_000),
+        Some(325)
+    );
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &payload.ciphertext, &[p1.clone(), p3.clone()], 1_000),
+        Some(325)
+    );
+
+    // A single regulator share alone cannot decrypt the transfer amount.
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &payload.ciphertext, &[p1], 1_000),
+        None
+    );
+
+    // Threshold-decrypt homomorphic cumulative audit balances for Alice (675) and Bob (325).
+    let alice_audit_bal = s.token.audit_balance(&alice);
+    let a1 = prover::partial_decrypt(&s.env, &s1, &alice_audit_bal);
+    let a2 = prover::partial_decrypt(&s.env, &s2, &alice_audit_bal);
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &alice_audit_bal, &[a1, a2], 1_000),
+        Some(675)
+    );
+
+    let bob_audit_bal = s.token.audit_balance(&bob);
+    let b1 = prover::partial_decrypt(&s.env, &s1, &bob_audit_bal);
+    let b3 = prover::partial_decrypt(&s.env, &s3, &bob_audit_bal);
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &bob_audit_bal, &[b1, b3], 1_000),
+        Some(325)
+    );
+}
+
+#[test]
+fn auditable_transfer_rejects_mismatched_ciphertext_and_tampered_proof() {
+    let mut s = Setup::new();
+    let alice = s.investor("US");
+    let bob = s.investor("GB");
+    let balance = s.funded(&alice, 1_000);
+
+    let (auditor_pk, _) =
+        prover::split_auditor_secret(&s.env, 2, 3, &BytesN::from_array(&s.env, &[0x11; 32]));
+    s.token.set_auditor_key(&s.admin, &auditor_pk, &2, &3);
+
+    // Sender commits to 300 in Pedersen commitment, but tries to lie to auditor with 100.
+    let (c, proof, amount_open, _) = s.build_transfer(&alice, &bob, &balance, 300);
+    let ctx = s.token.transfer_context(&alice, &bob);
+    let mut bad_payload = prover::prove_audit_equality(
+        &s.env,
+        &auditor_pk,
+        &pedersen::fr_u64(&s.env, 100), // mismatched value!
+        &amount_open.blinding,
+        &c,
+        &ctx,
+        OptionalStealthOutput::None,
+        Bytes::new(&s.env),
+        &BytesN::from_array(&s.env, &[0x22; 32]),
+    );
+
+    assert_eq!(
+        s.token.try_auditable_confidential_transfer(
+            &alice,
+            &bob,
+            &c,
+            &proof,
+            &bad_payload,
+            &memo(&s.env)
+        ),
+        Err(Ok(err(Error::InvalidAuditProof)))
+    );
+
+    // Also test a valid proof whose ciphertext is tampered afterward.
+    let mut tampered = prover::prove_audit_equality(
+        &s.env,
+        &auditor_pk,
+        &pedersen::fr_u64(&s.env, 300),
+        &amount_open.blinding,
+        &c,
+        &ctx,
+        OptionalStealthOutput::None,
+        Bytes::new(&s.env),
+        &BytesN::from_array(&s.env, &[0x33; 32]),
+    );
+    tampered.ciphertext.c2 = pedersen::add(
+        &s.env,
+        &tampered.ciphertext.c2,
+        &pedersen::public_amount(&s.env, 1),
+    );
+    assert_eq!(
+        s.token.try_auditable_confidential_transfer(
+            &alice,
+            &bob,
+            &c,
+            &proof,
+            &tampered,
+            &memo(&s.env)
+        ),
+        Err(Ok(err(Error::InvalidAuditProof)))
+    );
+
+    // Tampered z_v scalar is rejected.
+    bad_payload.equality_proof.z_v = BytesN::from_array(&s.env, &[0xFF; 32]);
+    assert_eq!(
+        s.token.try_auditable_confidential_transfer(
+            &alice,
+            &bob,
+            &c,
+            &proof,
+            &bad_payload,
+            &memo(&s.env)
+        ),
+        Err(Ok(err(Error::InvalidAuditProof)))
+    );
+}
+
+#[test]
+fn auditable_session_transfer_fits_per_transaction_budget() {
+    let mut s = Setup::new();
+    let alice = s.investor("US");
+    let bob = s.investor("GB");
+    let balance = s.funded(&alice, 1_000);
+
+    let (auditor_pk, shares) =
+        prover::split_auditor_secret(&s.env, 2, 3, &BytesN::from_array(&s.env, &[0x99; 32]));
+    s.token.set_auditor_key(&s.admin, &auditor_pk, &2, &3);
+
+    let (c, proof, amount_open, alice_after) = s.build_transfer(&alice, &bob, &balance, 420);
+    let ctx = s.token.transfer_context(&alice, &bob);
+    let payload = prover::prove_audit_equality(
+        &s.env,
+        &auditor_pk,
+        &pedersen::fr_u64(&s.env, amount_open.value),
+        &amount_open.blinding,
+        &c,
+        &ctx,
+        OptionalStealthOutput::None,
+        Bytes::from_slice(&s.env, b"session-audit"),
+        &BytesN::from_array(&s.env, &[0x88; 32]),
+    );
+
+    let (id, begin_cpu) = measured(&s.env, || {
+        s.token
+            .begin_auditable_transfer(&alice, &bob, &c, &proof, &payload, &memo(&s.env))
+    });
+    std::println!("begin_auditable_transfer: {begin_cpu} CPU instructions");
+    assert!(
+        begin_cpu < TX_CPU_LIMIT,
+        "begin_auditable_transfer used {begin_cpu}"
+    );
+
+    loop {
+        let (left, cpu) = measured(&s.env, || s.token.verify_step(&id, &STEP_POINTS));
+        assert!(cpu < TX_CPU_LIMIT, "verify_step used {cpu}");
+        if left == 0 {
+            break;
+        }
+    }
+    let ((), finish_cpu) = measured(&s.env, || s.token.finish(&id));
+    std::println!("finish (auditable): {finish_cpu} CPU instructions");
+    assert!(finish_cpu < TX_CPU_LIMIT, "finish used {finish_cpu}");
+
+    assert_eq!(s.token.available_balance(&alice), s.commit(&alice_after));
+    assert_eq!(s.token.pending_balance(&bob), s.commit(&amount_open));
+
+    // Decrypt Bob's audit balance with shares 1 and 2.
+    let bob_bal = s.token.audit_balance(&bob);
+    let p1 = prover::partial_decrypt(&s.env, &shares.get_unchecked(0), &bob_bal);
+    let p2 = prover::partial_decrypt(&s.env, &shares.get_unchecked(1), &bob_bal);
+    assert_eq!(
+        prover::threshold_decrypt_amount(&s.env, &bob_bal, &[p1, p2], 1_000),
+        Some(420)
+    );
+}

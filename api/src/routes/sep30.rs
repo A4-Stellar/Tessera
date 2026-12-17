@@ -47,7 +47,7 @@ pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 // Data Models
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, utoipa::ToSchema)]
 pub enum AuthMethod {
     #[serde(rename = "email")]
     Email,
@@ -175,7 +175,7 @@ impl Sep30ServerState {
         }
 
         let coordinator = Arc::new(MpcCoordinator::new(
-            ThresholdConfig::default(),
+            ThresholdConfig::new(2, 3).expect("valid SEP-30 MPC threshold"),
             network,
             master_public_key,
         ));
@@ -392,7 +392,7 @@ pub async fn recover_account(
     };
 
     // 3. Verify Identity Proofs against registered threshold
-    let valid_proofs_count = payload
+    let valid_proof_methods: std::collections::HashSet<_> = payload
         .identity_proofs
         .iter()
         .filter(|p| {
@@ -403,7 +403,9 @@ pub async fn recover_account(
                     .iter()
                     .any(|id| id.auth_method == p.auth_method)
         })
-        .count();
+        .map(|p| &p.auth_method)
+        .collect();
+    let valid_proofs_count = valid_proof_methods.len();
 
     if valid_proofs_count < record.threshold {
         if let Ok(mut audit) = state.audit_verifier.write() {

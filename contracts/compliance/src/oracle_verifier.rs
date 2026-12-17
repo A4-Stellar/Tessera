@@ -10,8 +10,24 @@
 
 use soroban_sdk::{
     contracttype, panic_with_error, token::TokenClient, xdr::ToXdr, Address, Bytes, BytesN, Env,
-    String, Vec,
+    IntoVal, String, Symbol, Val, Vec,
 };
+
+/// SEP-40 asset identifier passed to external price oracle contracts.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Sep40Asset {
+    Stellar(Address),
+    Other(Symbol),
+}
+
+/// SEP-40 price record returned by `lastprice(asset)`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceData {
+    pub price: i128,
+    pub timestamp: u64,
+}
 
 use crate::{ComplianceStatus, DataKey, Error, KycRecord};
 
@@ -489,4 +505,33 @@ fn extend_instance_ttl(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(MIN_INSTANCE_TTL, TARGET_INSTANCE_TTL);
+}
+
+/// Query a SEP-40 compliant price oracle contract for `asset_contract`'s latest
+/// USD price and its decimal precision.
+///
+/// Returns `None` if the oracle has no price, the price is non-positive, or the
+/// price timestamp is older than `max_age_secs` (when `max_age_secs > 0`).
+pub(crate) fn query_sep40_price(
+    env: &Env,
+    oracle: &Address,
+    asset_contract: &Address,
+    max_age_secs: u64,
+) -> Option<(i128, u32)> {
+    let asset = Sep40Asset::Stellar(asset_contract.clone());
+    let args: Vec<Val> = (asset,).into_val(env);
+    let data: Option<PriceData> =
+        env.invoke_contract(oracle, &Symbol::new(env, "lastprice"), args);
+    let data = data?;
+    if data.price <= 0 {
+        return None;
+    }
+    if max_age_secs > 0 {
+        let now = env.ledger().timestamp();
+        if now > data.timestamp && now - data.timestamp > max_age_secs {
+            return None;
+        }
+    }
+    let decimals: u32 = env.invoke_contract(oracle, &Symbol::new(env, "decimals"), Vec::new(env));
+    Some((data.price, decimals))
 }

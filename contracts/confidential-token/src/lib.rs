@@ -35,6 +35,7 @@
 //! the encrypted `memo`, which the contract passes through as opaque bytes.
 #![no_std]
 
+pub mod audit;
 pub mod bulletproofs;
 pub mod pedersen;
 #[cfg(any(test, feature = "testutils"))]
@@ -49,6 +50,10 @@ use soroban_sdk::{
     Bytes, Env, IntoVal, String, Symbol, Val, Vec, U256,
 };
 
+pub use audit::{
+    AuditPayload, AuditorConfig, ChaumPedersenProof, ElGamalCiphertext, OptionalStealthOutput,
+    StealthMetaAddress, StealthOutput,
+};
 use bulletproofs::Generators;
 pub use bulletproofs::RangeProof;
 use pedersen::Point;
@@ -90,6 +95,24 @@ pub enum Error {
     StaleSession = 15,
     /// `finish` was called before `verify_step` evaluated every term.
     VerificationIncomplete = 16,
+    /// The Chaum-Pedersen equality proof binding the auditor ciphertext to `C_out` failed.
+    InvalidAuditProof = 17,
+    /// An auditable transfer was attempted before an auditor threshold key was configured.
+    AuditorNotConfigured = 18,
+    /// Supplied auditor public key or threshold parameters are invalid.
+    InvalidAuditorKey = 19,
+}
+
+/// Payload for an auditable transfer verification session.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditableTransferOp {
+    pub to: Address,
+    pub amount_commitment: Point,
+    pub audit_ciphertext: ElGamalCiphertext,
+    pub stealth_output: OptionalStealthOutput,
+    pub memo: Bytes,
+    pub encrypted_audit_memo: Bytes,
 }
 
 /// State change a verification session applies once its proof checks out.
@@ -99,6 +122,8 @@ pub enum Error {
 pub enum SessionOp {
     /// `(to, amount_commitment, memo)`
     Transfer(Address, Point, Bytes),
+    /// Auditable confidential transfer with ElGamal ciphertext & optional stealth output.
+    AuditableTransfer(AuditableTransferOp),
     /// Public redemption amount.
     Burn(i128),
 }
@@ -159,6 +184,12 @@ enum DataKey {
     NextSession,
     /// Temporary storage: an unfinished `VerificationSession`.
     Session(u64),
+    /// Threshold regulator/auditor ElGamal public key configuration.
+    AuditorConfig,
+    /// Homomorphic ElGamal-encrypted balance under the auditor threshold key.
+    AuditBalance(Address),
+    /// Optional holder stealth meta-address `(scan_pk, spend_pk)`.
+    StealthMeta(Address),
 }
 
 #[contract]
@@ -266,8 +297,135 @@ impl ConfidentialTokenContract {
         env.storage()
             .persistent()
             .set(&DataKey::Pending(to.clone()), &pending);
+        let audit_bal = ElGamalCiphertext::add(
+            &env,
+            &Self::audit_balance(env.clone(), to.clone()),
+            &ElGamalCiphertext::public_amount(&env, amount),
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::AuditBalance(to.clone()), &audit_bal);
         env.events()
             .publish((symbol_short!("mint"), to), amount as i128);
+    }
+
+    /// Configure the regulator/auditor threshold ElGamal public key.
+    /// Requires `threshold >= 2` and `threshold <= total_shares` so no single
+    /// regulator or operator can unilaterally decrypt holder balances.
+    #[allow(deprecated)]
+    pub fn set_auditor_key(
+        env: Env,
+        admin: Address,
+        public_key: Point,
+        threshold: u32,
+        total_shares: u32,
+    ) {
+        Self::require_admin(&env, &admin);
+        if threshold < 2
+            || threshold > total_shares
+            || public_key == pedersen::identity(&env)
+            || !pedersen::is_valid_point(&env, &public_key)
+        {
+            panic_with_error!(env, Error::InvalidAuditorKey);
+        }
+        let cfg = AuditorConfig {
+            public_key: public_key.clone(),
+            threshold,
+            total_shares,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::AuditorConfig, &cfg);
+        env.events().publish(
+            (Symbol::new(&env, "auditor_key"),),
+            (public_key, threshold, total_shares),
+        );
+    }
+
+    pub fn auditor_config(env: Env) -> Option<AuditorConfig> {
+        env.storage().instance().get(&DataKey::AuditorConfig)
+    }
+
+    /// Register a stealth meta-address `(scan_pk, spend_pk)` for receiving
+    /// regulator-auditable stealth transfers.
+    pub fn register_stealth_address(
+        env: Env,
+        holder: Address,
+        scan_pk: Point,
+        spend_pk: Point,
+    ) {
+        holder.require_auth();
+        Self::require_initialized(&env);
+        if !pedersen::is_valid_point(&env, &scan_pk) || !pedersen::is_valid_point(&env, &spend_pk) {
+            panic_with_error!(env, Error::InvalidCommitment);
+        }
+        let meta = StealthMetaAddress { scan_pk, spend_pk };
+        env.storage()
+            .persistent()
+            .set(&DataKey::StealthMeta(holder), &meta);
+    }
+
+    pub fn stealth_meta_address(env: Env, holder: Address) -> Option<StealthMetaAddress> {
+        env.storage().persistent().get(&DataKey::StealthMeta(holder))
+    }
+
+    /// Return the holder's homomorphic ElGamal-encrypted balance under the
+    /// regulator threshold public key.
+    pub fn audit_balance(env: Env, holder: Address) -> ElGamalCiphertext {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AuditBalance(holder))
+            .unwrap_or_else(|| ElGamalCiphertext::zero(&env))
+    }
+
+    /// Move a hidden amount from `from` to `to` with an ElGamal-encrypted
+    /// auditor payload and a zero-knowledge Chaum-Pedersen equality proof
+    /// verifying that the encrypted amount matches `amount_commitment`.
+    pub fn auditable_confidential_transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount_commitment: Point,
+        proof: RangeProof,
+        audit_payload: AuditPayload,
+        memo: Bytes,
+    ) {
+        let mut session = Self::open_auditable_transfer(
+            &env,
+            from,
+            to,
+            amount_commitment,
+            &proof,
+            audit_payload,
+            memo,
+        );
+        let total = session.scalars.len();
+        Self::accumulate(&env, &mut session, total);
+        Self::settle(&env, session);
+    }
+
+    /// Multi-transaction variant of `auditable_confidential_transfer`.
+    /// Verifies the Chaum-Pedersen equality proof immediately and returns a
+    /// session id for `verify_step` / `finish`.
+    pub fn begin_auditable_transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount_commitment: Point,
+        proof: RangeProof,
+        audit_payload: AuditPayload,
+        memo: Bytes,
+    ) -> u64 {
+        let session = Self::open_auditable_transfer(
+            &env,
+            from,
+            to,
+            amount_commitment,
+            &proof,
+            audit_payload,
+            memo,
+        );
+        Self::store_new_session(&env, &session)
     }
 
     /// Move a hidden amount from `from` to `to`, verifying in one call.
@@ -553,6 +711,79 @@ impl ConfidentialTokenContract {
         )
     }
 
+    fn open_auditable_transfer(
+        env: &Env,
+        from: Address,
+        to: Address,
+        amount_commitment: Point,
+        proof: &RangeProof,
+        audit_payload: AuditPayload,
+        memo: Bytes,
+    ) -> VerificationSession {
+        from.require_auth();
+        Self::require_not_paused(env);
+        if from == to {
+            panic_with_error!(env, Error::SelfTransfer);
+        }
+        if memo.len() > MAX_MEMO_BYTES || audit_payload.encrypted_audit_memo.len() > MAX_MEMO_BYTES
+        {
+            panic_with_error!(env, Error::MemoTooLarge);
+        }
+        Self::require_compliant(env, &from, &to);
+        if !pedersen::is_valid_point(env, &amount_commitment) {
+            panic_with_error!(env, Error::InvalidCommitment);
+        }
+        if let OptionalStealthOutput::Some(ref stealth) = audit_payload.stealth_output {
+            if !pedersen::is_valid_point(env, &stealth.ephemeral_pk)
+                || !pedersen::is_valid_point(env, &stealth.one_time_key)
+            {
+                panic_with_error!(env, Error::InvalidCommitment);
+            }
+        }
+
+        let auditor_cfg: AuditorConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::AuditorConfig)
+            .unwrap_or_else(|| panic_with_error!(env, Error::AuditorNotConfigured));
+
+        let context = Self::transfer_context(env.clone(), from.clone(), to.clone());
+
+        if !audit::verify_chaum_pedersen_equality(
+            env,
+            &auditor_cfg.public_key,
+            &amount_commitment,
+            &audit_payload.ciphertext,
+            &audit_payload.equality_proof,
+            &context,
+        ) {
+            panic_with_error!(env, Error::InvalidAuditProof);
+        }
+
+        let available = Self::available_balance(env.clone(), from.clone());
+        let remaining = pedersen::sub(env, &available, &amount_commitment);
+        let mut commitments = Vec::new(env);
+        commitments.push_back(amount_commitment.clone());
+        commitments.push_back(remaining.clone());
+
+        Self::open_session(
+            env,
+            from,
+            SessionOp::AuditableTransfer(AuditableTransferOp {
+                to,
+                amount_commitment,
+                audit_ciphertext: audit_payload.ciphertext,
+                stealth_output: audit_payload.stealth_output,
+                memo,
+                encrypted_audit_memo: audit_payload.encrypted_audit_memo,
+            }),
+            remaining,
+            &commitments,
+            proof,
+            &context,
+        )
+    }
+
     fn open_burn(
         env: &Env,
         from: Address,
@@ -696,11 +927,68 @@ impl ConfidentialTokenContract {
                     (amount_commitment, memo),
                 );
             }
+            SessionOp::AuditableTransfer(op) => {
+                let AuditableTransferOp {
+                    to,
+                    amount_commitment,
+                    audit_ciphertext: audit_ct,
+                    stealth_output,
+                    memo,
+                    encrypted_audit_memo,
+                } = op;
+                Self::require_compliant(env, &from, &to);
+                Self::set_available(env, &from, &session.remaining);
+                let pending = pedersen::add(
+                    env,
+                    &Self::pending_balance(env.clone(), to.clone()),
+                    &amount_commitment,
+                );
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::Pending(to.clone()), &pending);
+
+                // Homomorphically update auditor-encrypted balances.
+                let from_audit = ElGamalCiphertext::sub(
+                    env,
+                    &Self::audit_balance(env.clone(), from.clone()),
+                    &audit_ct,
+                );
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::AuditBalance(from.clone()), &from_audit);
+                let to_audit = ElGamalCiphertext::add(
+                    env,
+                    &Self::audit_balance(env.clone(), to.clone()),
+                    &audit_ct,
+                );
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::AuditBalance(to.clone()), &to_audit);
+
+                env.events().publish(
+                    (Symbol::new(env, "audit_transfer"), from, to),
+                    (
+                        amount_commitment,
+                        audit_ct,
+                        stealth_output,
+                        memo,
+                        encrypted_audit_memo,
+                    ),
+                );
+            }
             SessionOp::Burn(amount) => {
                 if !Self::compliance_allows(env, &from) {
                     panic_with_error!(env, Error::SenderNotCompliant);
                 }
                 Self::set_available(env, &from, &session.remaining);
+                let from_audit = ElGamalCiphertext::sub(
+                    env,
+                    &Self::audit_balance(env.clone(), from.clone()),
+                    &ElGamalCiphertext::public_amount(env, amount as u64),
+                );
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::AuditBalance(from.clone()), &from_audit);
                 let supply: u64 = env.storage().instance().get(&DataKey::TotalSupply).unwrap();
                 // Cannot underflow: every unit of a proven non-negative
                 // balance was minted, and `amount` fit in u64 at `begin`.

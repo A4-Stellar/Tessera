@@ -79,6 +79,95 @@ pub fn archive_object_key(network: &str, start_ledger: u32, end_ledger: u32) -> 
     format!("ledger-archive/{network}/{start_ledger:010}-{end_ledger:010}.jsonl.zst")
 }
 
+// ---------------------------------------------------------------------------
+// Parquet archive reader (cold tier for time-travel queries)
+// ---------------------------------------------------------------------------
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::record::RowAccessor;
+
+/// Local path of a Parquet holder snapshot exported by `GET /v1/export`.
+pub fn archive_parquet_path(directory: &Path, contract_id: &str, ledger: u32) -> PathBuf {
+    let safe: String = contract_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    directory.join(format!("{safe}-{ledger:020}.parquet"))
+}
+
+/// Read one Parquet snapshot into holder records. Returns `None` when the
+/// file is missing or unreadable — the caller then falls back to the in-memory
+/// event replay rather than failing the request.
+pub fn read_holder_snapshot_parquet(
+    directory: &Path,
+    contract_id: &str,
+    ledger: u32,
+) -> Option<Vec<crate::models::Holder>> {
+    let file = File::open(archive_parquet_path(directory, contract_id, ledger)).ok()?;
+    let reader = SerializedFileReader::new(file).ok()?;
+    let rows = reader.get_row_iter(None).ok()?;
+    let mut holders = Vec::new();
+    for row in rows {
+        let row = row.ok()?;
+        // Column order is fixed by `routes::export::build_parquet`:
+        // asset_id, asset_name, symbol, ledger, address, balance, share_percent.
+        let address = row.get_string(4).ok()?.to_string();
+        let balance = row.get_string(5).ok()?.to_string();
+        let share_percent = row.get_double(6).unwrap_or(0.0);
+        holders.push(crate::models::Holder {
+            address,
+            balance,
+            share_percent,
+        });
+    }
+    Some(holders)
+}
+
+/// Nearest archived snapshot at or before `ledger` for `contract_id`.
+pub fn latest_archived_snapshot(
+    directory: &Path,
+    contract_id: &str,
+    ledger: u32,
+) -> Option<(u32, Vec<crate::models::Holder>)> {
+    let prefix = format!("{}:", contract_id);
+    let mut best: Option<(u32, Vec<crate::models::Holder>)> = None;
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(snapshot_ledger) = rest
+            .strip_suffix(".parquet")
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if snapshot_ledger > ledger {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|(current, _)| snapshot_ledger <= *current)
+        {
+            continue;
+        }
+        if let Some(holders) = read_holder_snapshot_parquet(directory, contract_id, snapshot_ledger)
+        {
+            best = Some((snapshot_ledger, holders));
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

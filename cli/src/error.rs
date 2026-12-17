@@ -31,6 +31,21 @@ pub enum CliError {
     },
     Prompt(String),
     Template(String),
+    /// Soroban RPC or transport failure during `upgrade-check`/`deploy`.
+    Rpc(String),
+    /// A live contract's instance/WASM metadata diverged from local schema.
+    UpgradeMismatch {
+        contract: String,
+        details: Vec<String>,
+    },
+    /// A spawned verification tool exited unsuccessfully.
+    CommandFailed {
+        command: String,
+        status: Option<i32>,
+        stderr: String,
+    },
+    /// Invalid or missing configuration (RPC URL, signer endpoint, …).
+    Config(String),
     /// `docker compose` could not be launched or exited non-zero.
     Sandbox(String),
     /// `dev` environment command failed.
@@ -77,6 +92,22 @@ impl Display for CliError {
             }
             Self::Prompt(message) => write!(formatter, "interactive prompt failed: {message}"),
             Self::Template(message) => write!(formatter, "template error: {message}"),
+            Self::Rpc(message) => write!(formatter, "Soroban RPC error: {message}"),
+            Self::UpgradeMismatch { contract, details } => write!(
+                formatter,
+                "upgrade mismatch for '{contract}': {}",
+                details.join("; ")
+            ),
+            Self::CommandFailed {
+                command,
+                status,
+                stderr,
+            } => write!(
+                formatter,
+                "command '{command}' failed (status {status:?}): {}",
+                stderr.trim()
+            ),
+            Self::Config(message) => write!(formatter, "configuration error: {message}"),
             Self::Sandbox(message) => write!(formatter, "sandbox error: {message}"),
             Self::Dev(message) => write!(formatter, "dev environment error: {message}"),
         }

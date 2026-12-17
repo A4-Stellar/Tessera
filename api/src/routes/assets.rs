@@ -127,6 +127,10 @@ pub struct AssetEventsQuery {
     /// default view; diagnostics are debugging-oriented and opt-in.
     #[serde(default)]
     pub include_diagnostics: bool,
+    /// Skip this many diagnostic events when paging.
+    pub offset: Option<usize>,
+    /// Maximum diagnostic events returned. Omitted means no additional cap.
+    pub limit: Option<usize>,
 }
 
 /// Diagnostic events captured for a single asset by its registry id.
@@ -149,6 +153,12 @@ pub async fn events(
     } else {
         Vec::new()
     };
+    let offset = query.offset.unwrap_or(0).min(diagnostics.len());
+    let diagnostics = diagnostics
+        .into_iter()
+        .skip(offset)
+        .take(query.limit.unwrap_or(usize::MAX).min(1000))
+        .collect::<Vec<_>>();
 
     Ok(Json(serde_json::json!({
         "asset_id": id,

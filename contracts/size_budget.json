@@ -1,6 +1,7 @@
 {
   "version": 1,
   "limit_bytes": 65536,
+  "default": 65536,
   "warning_threshold_percent": 85,
   "notes": "Per-contract WASM size budgets for the Tessera Soroban workspace. The Soroban contract size limit is 65,536 bytes; the 85% warning threshold (55,705 bytes) drives the near-limit code-size issue. Every workspace member defaults to the hard limit until measured evidence justifies a tighter per-contract budget. The tessera-no-std utility crate is an rlib (no WASM artifact) and is intentionally not listed here. Update this file together with .github/workflows/wasm-size.yml and contracts/scripts/check_wasm_size.py when adding new workspace members.",
   "contracts": {
@@ -25,6 +26,13 @@
     "tessera-escrow": 65536,
     "tessera-emergency-liquidation": 65536,
     "tessera-insurance": 65536,
-    "tessera-fx-hedge": 65536
+    "tessera-fx-hedge": 65536,
+    "common": 65536,
+    "asset-token": 65536,
+    "compliance": 65536,
+    "registry": 65536,
+    "dividend": 65536,
+    "governance": 65536,
+    "vaults": 65536
   }
 }

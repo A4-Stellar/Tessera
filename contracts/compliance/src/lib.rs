@@ -13,19 +13,27 @@ use soroban_sdk::{
 };
 
 mod attestation;
+pub mod concentration;
 pub mod multisig_transfer;
+pub mod offering;
 mod oracle_verifier;
 pub mod velocity;
+pub mod wash_trade;
 mod verifiable_credentials;
 pub mod zk_aggregator;
 #[cfg(test)]
 mod zk_aggregator_test;
 pub use attestation::{IdentityAttestation, RevocationProof};
+pub use concentration::{ConcentrationLimit, ExposureSnapshot};
 pub use multisig_transfer::{MultiSigTransferPolicy, PendingTransfer};
-pub use oracle_verifier::{OracleAttestation, OracleConfig, OracleSignature};
+pub use offering::{OfferingRule, OfferingRuleType};
+pub use oracle_verifier::{
+    OracleAttestation, OracleConfig, OracleSignature, PriceData, Sep40Asset,
+};
 pub use verifiable_credentials::VerifiableCredential;
+pub use wash_trade::{ExemptContractKind, SuspiciousFlowDetected, TransferHop, WashTradeConfig};
 pub use zk_aggregator::{AggregatedProof, AggregationVerifyingKey, ZkAccreditation};
-use soroban_sdk::{contractclient, contracttype, Address, Bytes, BytesN, Env, Vec};
+use soroban_sdk::contractclient;
 
 #[contracttype]
 enum AggKey {
@@ -112,6 +120,15 @@ pub enum Error {
     MultisigInvalidAmount = 35,
     /// The policy changed after the transfer was requested.
     MultisigPolicyChanged = 36,
+    /// Issue #536 (cross-asset issuer concentration limits), appended after 36.
+    ConcentrationLimitInvalid = 37,
+    ConcentrationGroupLimitReached = 38,
+    LinkedAccountLimitReached = 39,
+    InvalidIdentityCredential = 40,
+    /// Issue #537 (wash-trade and circular self-transfer detection), appended after 40.
+    WashTradeConfigInvalid = 41,
+    /// Issue #538 (Reg S / Reg D offering rules & US-person geofencing), appended after 41.
+    OfferingRuleInvalid = 42,
 }
 
 #[derive(Clone)]
@@ -261,24 +278,27 @@ impl ComplianceContract {
     }
 
     pub fn is_allowed(env: Env, address: Address) -> bool {
-        if oracle_verifier::oracle_mode_enabled(&env) {
-            return oracle_verifier::verify(&env, &address);
-        }
-        if attestation::issuer_mode_enabled(&env) {
-            return attestation::verify(&env, &address);
-        }
-        let record: Option<KycRecord> = env.storage().persistent().get(&DataKey::Record(address));
-        let record = match record {
-            Some(r) => r,
-            None => return false,
+        let base_allowed = if oracle_verifier::oracle_mode_enabled(&env) {
+            oracle_verifier::verify(&env, &address)
+        } else if attestation::issuer_mode_enabled(&env) {
+            attestation::verify(&env, &address)
+        } else {
+            let record: Option<KycRecord> =
+                env.storage().persistent().get(&DataKey::Record(address.clone()));
+            match record {
+                Some(r)
+                    if r.status == ComplianceStatus::Approved
+                        && (r.expires_at == 0 || env.ledger().sequence() < r.expires_at) =>
+                {
+                    !Self::is_jurisdiction_blocked(env.clone(), r.jurisdiction)
+                }
+                _ => false,
+            }
         };
-        if record.status != ComplianceStatus::Approved {
+        if !base_allowed {
             return false;
         }
-        if record.expires_at != 0 && env.ledger().sequence() >= record.expires_at {
-            return false;
-        }
-        !Self::is_jurisdiction_blocked(env.clone(), record.jurisdiction)
+        concentration::check_all_limits_for_holder(&env, &address)
     }
 
     pub fn set_velocity_window(env: Env, admin: Address, window_ledgers: u32) {
@@ -321,6 +341,114 @@ impl ComplianceContract {
     pub fn check_velocity(env: Env, account: Address, amount: i128, jurisdiction: String) -> bool {
         Self::require_not_paused(&env);
         velocity::check_and_record(&env, &account, amount, &jurisdiction)
+    }
+
+    // ---- issue #536: cross-asset issuer concentration limits ----
+
+    /// Configure or replace a cross-asset concentration cap for an issuer or
+    /// asset-class group. Admin-authenticated.
+    pub fn set_concentration_limit(env: Env, admin: Address, limit: ConcentrationLimit) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        let group_id = limit.issuer_group_id.clone();
+        let max_bps = limit.max_bps;
+        let max_usd = limit.max_usd_equivalent;
+        concentration::set_limit(&env, limit);
+        env.events()
+            .publish((symbol_short!("conclim"), group_id), (max_bps, max_usd));
+    }
+
+    /// Remove a previously configured cross-asset concentration cap.
+    pub fn remove_concentration_limit(env: Env, admin: Address, issuer_group_id: BytesN<32>) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        concentration::remove_limit(&env, &issuer_group_id);
+        env.events()
+            .publish((symbol_short!("concdel"),), issuer_group_id);
+    }
+
+    /// Retrieve the configured concentration limit for `issuer_group_id`.
+    pub fn get_concentration_limit(
+        env: Env,
+        issuer_group_id: BytesN<32>,
+    ) -> Option<ConcentrationLimit> {
+        concentration::get_limit(&env, &issuer_group_id)
+    }
+
+    /// Admin-authenticated binding of `account` to a linked-identity group ID
+    /// so split wallets belonging to the same investor are aggregated together.
+    pub fn link_identity_account(
+        env: Env,
+        admin: Address,
+        account: Address,
+        identity_group_id: BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        concentration::link_account(&env, &account, &identity_group_id);
+        env.events()
+            .publish((symbol_short!("idlink"), account), identity_group_id);
+    }
+
+    /// Self-service linking of `credential.subject` to the identity group
+    /// derived from a valid W3C Verifiable Credential and `identity_salt`.
+    pub fn link_identity_with_credential(
+        env: Env,
+        credential: VerifiableCredential,
+        identity_salt: BytesN<32>,
+    ) -> BytesN<32> {
+        Self::require_not_paused(&env);
+        let group_id =
+            verifiable_credentials::verify_and_derive_group(&env, &credential, &identity_salt)
+                .unwrap_or_else(|| panic_with_error!(env, Error::InvalidIdentityCredential));
+        concentration::link_account(&env, &credential.subject, &group_id);
+        env.events().publish(
+            (symbol_short!("idlink"), credential.subject),
+            group_id.clone(),
+        );
+        group_id
+    }
+
+    /// Unlink `account` from its linked-identity group. Admin-authenticated.
+    pub fn unlink_identity_account(env: Env, admin: Address, account: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        concentration::unlink_account(&env, &account);
+    }
+
+    /// Resolve the effective identity group ID for `account`.
+    pub fn get_identity_group(env: Env, account: Address) -> BytesN<32> {
+        concentration::identity_group_of(&env, &account)
+    }
+
+    /// Check whether `holder` (aggregated across all linked wallets) remains
+    /// within the configured concentration limit for `issuer_group_id` after
+    /// adding `additional_amount` of `target_token`.
+    pub fn check_concentration(
+        env: Env,
+        holder: Address,
+        issuer_group_id: BytesN<32>,
+        target_token: Option<Address>,
+        additional_amount: i128,
+    ) -> bool {
+        Self::require_not_paused(&env);
+        concentration::check_group_exposure(
+            &env,
+            &holder,
+            &issuer_group_id,
+            target_token.as_ref(),
+            additional_amount,
+        )
+    }
+
+    /// Return the most recently cached exposure snapshot for
+    /// `(holder, issuer_group_id)` from `TemporaryStorage`.
+    pub fn get_exposure_snapshot(
+        env: Env,
+        holder: Address,
+        issuer_group_id: BytesN<32>,
+    ) -> Option<ExposureSnapshot> {
+        concentration::get_exposure_snapshot(&env, &holder, &issuer_group_id)
     }
 
     /// Verify a W3C-style credential transiently; no credential or claim is stored.
@@ -771,6 +899,135 @@ impl ComplianceContract {
         multisig_transfer::pending(&env, transfer_id)
     }
 
+
+    // ---- issue #537: wash-trade and circular self-transfer detection ----
+
+    /// Configure the wash-trade ring-buffer and cooldown window. Admin-authenticated.
+    pub fn set_wash_trade_config(env: Env, admin: Address, config: WashTradeConfig) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::set_config(&env, config);
+    }
+
+    pub fn get_wash_trade_config(env: Env) -> WashTradeConfig {
+        wash_trade::get_config(&env)
+    }
+
+    /// Whitelist an AMM, orderbook, or settlement contract so legitimate
+    /// liquidity routing is exempt from circular transfer detection.
+    pub fn set_exempt_contract(
+        env: Env,
+        admin: Address,
+        contract: Address,
+        kind: ExemptContractKind,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::set_exempt(&env, &contract, kind);
+    }
+
+    /// Remove a previously whitelisted contract from wash-trade exemptions.
+    pub fn remove_exempt_contract(env: Env, admin: Address, contract: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        wash_trade::remove_exempt(&env, &contract);
+    }
+
+    pub fn get_exempt_contract_kind(env: Env, contract: Address) -> Option<ExemptContractKind> {
+        wash_trade::get_exempt_kind(&env, &contract)
+    }
+
+    /// Transfer-gate check for circular self-transfers and 2-hop / 3-hop wash
+    /// trades within the configured cooldown window. Records the hop in
+    /// `TemporaryStorage` when allowed and emits `SuspiciousFlowDetected` on
+    /// detection.
+    pub fn check_and_record_transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> bool {
+        Self::require_not_paused(&env);
+        wash_trade::check_and_record(&env, &from, &to, amount)
+    }
+
+    /// Inspect an account's bounded outbound transfer ring-buffer.
+    pub fn get_transfer_ring(env: Env, account: Address) -> Vec<TransferHop> {
+        wash_trade::get_ring_entries(&env, &account)
+    }
+
+
+    // ---- issue #538: Reg S / Reg D lockup & dynamic US-person geofencing ----
+
+    /// Configure or replace the offering rule for a token tranche. Admin-authenticated.
+    pub fn set_offering_rule(
+        env: Env,
+        admin: Address,
+        tranche_id: BytesN<32>,
+        rule: OfferingRule,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_rule(&env, &tranche_id, rule);
+    }
+
+    /// Remove a tranche offering rule. Admin-authenticated.
+    pub fn remove_offering_rule(env: Env, admin: Address, tranche_id: BytesN<32>) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::remove_rule(&env, &tranche_id);
+    }
+
+    pub fn get_offering_rule(env: Env, tranche_id: BytesN<32>) -> Option<OfferingRule> {
+        offering::get_rule(&env, &tranche_id)
+    }
+
+    /// Assign a custom ISO jurisdiction code to a bit position (`0..64`) for
+    /// `OfferingRule` allow/block bitmaps. Admin-authenticated.
+    pub fn set_jurisdiction_bit(env: Env, admin: Address, jurisdiction: String, bit: u32) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_jurisdiction_bit(&env, jurisdiction, bit);
+    }
+
+    /// Configure the external `ZkAccreditationContract` (`zk_accreditation.rs`)
+    /// used to verify privacy-preserving accreditation commitments.
+    pub fn set_zk_accreditation_contract(env: Env, admin: Address, verifier: Address) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::set_zk_accreditation_contract(&env, verifier);
+    }
+
+    /// Bind an investor address to their privacy-preserving ZK accreditation
+    /// identity commitment (no raw net-worth metadata stored on-chain).
+    pub fn bind_accreditation_commitment(
+        env: Env,
+        admin: Address,
+        investor: Address,
+        identity_commitment: Bytes,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin);
+        offering::bind_accreditation_commitment(&env, &investor, identity_commitment);
+    }
+
+    /// Returns `true` if `investor` holds a valid accreditation attestation via
+    /// either `zk_aggregator` or `zk_accreditation`.
+    pub fn is_investor_accredited(env: Env, investor: Address) -> bool {
+        offering::is_accredited(&env, &investor)
+    }
+
+    /// Enforce per-tranche Reg S / Reg D lockup, jurisdiction bitmap, US-person
+    /// geofencing, and bilateral accreditation rules for `from -> to`.
+    pub fn check_offering_transfer(
+        env: Env,
+        tranche_id: BytesN<32>,
+        from: Address,
+        to: Address,
+    ) -> bool {
+        offering::check_transfer(&env, &tranche_id, &from, &to)
+    }
+
     pub fn version(_env: Env) -> u64 {
         1
     }
@@ -907,6 +1164,12 @@ pub mod zk_range_proof;
 pub mod zk_verifier;
 
 #[cfg(test)]
+mod concentration_test;
+#[cfg(test)]
 mod multisig_transfer_test;
+#[cfg(test)]
+mod offering_test;
+#[cfg(test)]
+mod wash_trade_test;
 #[cfg(test)]
 mod mutation_test;

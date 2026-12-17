@@ -11,6 +11,7 @@ use tokio::time::interval;
 
 use crate::indexer::AppState;
 use crate::models::Event;
+use crate::middleware::pii_scrubber::scrub_bytes;
 
 #[utoipa::path(get, path="/v1/ws", tag="Realtime", responses((status=101, description="WebSocket upgrade")))]
 pub async fn handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -77,6 +78,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 
                         if should_send {
                             if let Ok(msg) = serde_json::to_string(event) {
+                                let scrubbed = scrub_bytes(msg.as_bytes());
+                                let msg = String::from_utf8(scrubbed.into_owned()).unwrap_or_default();
                                 if socket.send(Message::Text(msg)).await.is_err() {
                                     break; // break the loop, socket closed
                                 }

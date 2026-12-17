@@ -3,7 +3,9 @@
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
-    symbol_short, Address, Env, IntoVal,
+    symbol_short,
+    xdr::{AccountId, PublicKey, ScAddress, ScVal, ToXdr, Uint256},
+    Address, Bytes, BytesN, Env, IntoVal,
 };
 
 #[contractclient(name = "TokenClient")]
@@ -27,6 +29,28 @@ pub struct VestingSchedule {
     pub slashed_amount: i128,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneUnlock {
+    pub oracle: Address,
+    pub milestone_id: BytesN<32>,
+    pub amount: i128,
+    pub completed: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimPermitPayload {
+    pub version: u32,
+    pub contract: Address,
+    pub network_id: BytesN<32>,
+    pub nonce: u64,
+    pub beneficiary: Address,
+    pub relayer: Address,
+    pub schedule_id: u64,
+    pub deadline_ledger: u32,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -45,6 +69,11 @@ pub enum Error {
     ReentrantClaim = 11,
     /// #388: slash bps exceeds maximum (10_000).
     InvalidSlashBps = 12,
+    PermitExpired = 13,
+    PermitInvalidOwnerKey = 14,
+    MilestoneNotFound = 15,
+    MilestoneAlreadyCompleted = 16,
+    InvalidMilestoneProof = 17,
 }
 
 #[derive(Clone)]
@@ -57,6 +86,8 @@ enum DataKey {
     Schedule(u64),
     /// #388: reentrancy guard for claim_vested_tokens.
     ClaimInProgress(u64),
+    Milestone(u64),
+    PermitNonce(Address),
 }
 
 #[contract]
@@ -136,10 +167,127 @@ impl VestingContract {
         id
     }
 
+    /// Attach a performance milestone to a newly funded time-based schedule.
+    /// Completion unlocks `milestone_amount` even if the time cliff has not
+    /// elapsed; later linear vesting catches up without double counting.
+    pub fn create_hybrid_schedule(
+        env: Env,
+        admin: Address,
+        beneficiary: Address,
+        start_time: u64,
+        cliff_duration: u64,
+        total_duration: u64,
+        amount: i128,
+        revocable: bool,
+        oracle: Address,
+        milestone_id: BytesN<32>,
+        milestone_amount: i128,
+    ) -> u64 {
+        if milestone_amount <= 0 || milestone_amount > amount {
+            panic_with_error!(env, Error::InvalidAmount);
+        }
+        let id = Self::create_vesting_schedule(
+            env.clone(),
+            admin,
+            beneficiary,
+            start_time,
+            cliff_duration,
+            total_duration,
+            amount,
+            revocable,
+        );
+        env.storage().persistent().set(
+            &DataKey::Milestone(id),
+            &MilestoneUnlock {
+                oracle,
+                milestone_id,
+                amount: milestone_amount,
+                completed: false,
+            },
+        );
+        id
+    }
+
+    /// Record an authenticated oracle attestation for a configured milestone.
+    pub fn complete_milestone(
+        env: Env,
+        oracle: Address,
+        schedule_id: u64,
+        milestone_id: BytesN<32>,
+    ) {
+        oracle.require_auth();
+        let mut milestone: MilestoneUnlock = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Milestone(schedule_id))
+            .unwrap_or_else(|| panic_with_error!(env, Error::MilestoneNotFound));
+        if milestone.oracle != oracle || milestone.milestone_id != milestone_id {
+            panic_with_error!(env, Error::InvalidMilestoneProof);
+        }
+        if milestone.completed {
+            panic_with_error!(env, Error::MilestoneAlreadyCompleted);
+        }
+        milestone.completed = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Milestone(schedule_id), &milestone);
+        env.events().publish(
+            (symbol_short!("milestone"), oracle),
+            (schedule_id, milestone_id, milestone.amount),
+        );
+    }
+
     /// Claim all currently vested but previously unclaimed tokens for one schedule.
     /// #388: guarded against reentrancy via a TemporaryStorage mutex flag.
     pub fn claim_vested_tokens(env: Env, beneficiary: Address, schedule_id: u64) -> i128 {
         beneficiary.require_auth();
+        Self::claim(&env, &beneficiary, schedule_id)
+    }
+
+    /// Relay a beneficiary claim using a domain-separated, single-use permit.
+    pub fn claim_with_permit(
+        env: Env,
+        beneficiary: Address,
+        relayer: Address,
+        schedule_id: u64,
+        deadline_ledger: u32,
+        signature: BytesN<64>,
+    ) -> i128 {
+        relayer.require_auth();
+        if env.ledger().sequence() > deadline_ledger {
+            panic_with_error!(env, Error::PermitExpired);
+        }
+        let nonce_key = DataKey::PermitNonce(beneficiary.clone());
+        let nonce: u64 = env.storage().persistent().get(&nonce_key).unwrap_or(0);
+        let payload = ClaimPermitPayload {
+            version: 1,
+            contract: env.current_contract_address(),
+            network_id: env.ledger().network_id(),
+            nonce,
+            beneficiary: beneficiary.clone(),
+            relayer,
+            schedule_id,
+            deadline_ledger,
+        };
+        let digest: Bytes = env.crypto().sha256(&payload.to_xdr(&env)).into();
+        let public_key = Self::account_public_key(&env, &beneficiary)
+            .unwrap_or_else(|| panic_with_error!(env, Error::PermitInvalidOwnerKey));
+        env.crypto().ed25519_verify(&public_key, &digest, &signature);
+        let next_nonce = nonce
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
+        env.storage().persistent().set(&nonce_key, &next_nonce);
+        Self::claim(&env, &beneficiary, schedule_id)
+    }
+
+    pub fn permit_nonce(env: Env, beneficiary: Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PermitNonce(beneficiary))
+            .unwrap_or(0)
+    }
+
+    fn claim(env: &Env, beneficiary: &Address, schedule_id: u64) -> i128 {
 
         // #388: reentrancy guard
         let guard_key = DataKey::ClaimInProgress(schedule_id);
@@ -148,20 +296,20 @@ impl VestingContract {
         }
         env.storage().temporary().set(&guard_key, &true);
 
-        let mut schedule = Self::schedule(&env, schedule_id);
-        if schedule.beneficiary != beneficiary {
+        let mut schedule = Self::schedule(env, schedule_id);
+        if schedule.beneficiary != *beneficiary {
             env.storage().temporary().remove(&guard_key);
             panic_with_error!(env, Error::NotBeneficiary);
         }
 
-        let vested = Self::vested_at(&env, &schedule, env.ledger().timestamp());
+        let vested = Self::vested_at(env, &schedule, env.ledger().timestamp());
         let claimable = vested.saturating_sub(schedule.claimed);
         if claimable > 0 {
             schedule.claimed = schedule
                 .claimed
                 .checked_add(claimable)
                 .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
-            Self::transfer_from_contract(&env, &beneficiary, claimable);
+            Self::transfer_from_contract(env, beneficiary, claimable);
             env.storage()
                 .persistent()
                 .set(&DataKey::Schedule(schedule_id), &schedule);
@@ -295,15 +443,35 @@ impl VestingContract {
             .start_time
             .checked_add(schedule.cliff_duration)
             .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
+        let milestone_vested = env
+            .storage()
+            .persistent()
+            .get::<_, MilestoneUnlock>(&DataKey::Milestone(schedule.id))
+            .filter(|milestone| milestone.completed)
+            .map(|milestone| milestone.amount)
+            .unwrap_or(0);
         if effective_now < cliff_at || effective_now < schedule.start_time {
-            return 0;
+            return core::cmp::min(milestone_vested, schedule.amount);
         }
         let elapsed = core::cmp::min(effective_now - schedule.start_time, schedule.total_duration);
         // Vest on the original curve; a slash only removes unvested tokens, so cap at the remaining amount.
         let numerator = (schedule.amount + schedule.slashed_amount)
             .checked_mul(elapsed as i128)
             .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
-        core::cmp::min(numerator / schedule.total_duration as i128, schedule.amount)
+        let linear_vested = core::cmp::min(
+            numerator / schedule.total_duration as i128,
+            schedule.amount,
+        );
+        core::cmp::max(linear_vested, core::cmp::min(milestone_vested, schedule.amount))
+    }
+
+    fn account_public_key(env: &Env, owner: &Address) -> Option<BytesN<32>> {
+        match ScVal::from(owner.clone()) {
+            ScVal::Address(ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(
+                Uint256(key),
+            )))) => Some(BytesN::from_array(env, &key)),
+            _ => None,
+        }
     }
 
     fn transfer_from_contract(env: &Env, to: &Address, amount: i128) {

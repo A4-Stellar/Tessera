@@ -72,6 +72,27 @@ cargo test
 
 The templates are embedded in the binary, so generation does not access the network or read files from the Tessera repository.
 
+## Pre-deployment checks
+
+```bash
+# Compare a live contract instance/WASM against contracts/common/src/storage_schema.rs
+# and contracts/size_budget.json. Prints a JSON report and exits non-zero on mismatch.
+tessera-cli upgrade-check --contract asset-token \
+  --rpc https://soroban-testnet.stellar.org \
+  --contract-id CBX5SMLTXX6JP4HA5GQIO2V6QM7WCUGL2GZ6D4U773HMRI6RXISKPUR3
+
+# Run cargo test, the WASM size budget checker, the AST reentrancy scanner and
+# optional kani/mutation checks; emit unified JSON (or SARIF with --sarif).
+tessera-cli verify --wasm-dir target/wasm32-unknown-unknown/release --sarif
+
+# Prepare a 2-of-3 threshold-signed deploy through services/mpc-signer/.
+# The signer HTTP endpoint defaults to RWA_MPC_SIGNER_URL.
+tessera-cli deploy --signer mpc --contract asset-token \
+  --rpc https://soroban-testnet.stellar.org \
+  --wasm target/wasm32-unknown-unknown/release/tessera_asset_token.wasm \
+  --source GAIQGTOBTTLLDJ4SWGGESM7UWJ2DI4K3ZNHUSHPDKJL2IE5FKY3BSRAA --dry-run
+```
+
 ## Regulatory sandbox (issue #468)
 
 One command starts an isolated stack: Stellar quickstart, all contracts,

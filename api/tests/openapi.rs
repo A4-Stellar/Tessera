@@ -32,7 +32,7 @@ fn mounted_paths() -> BTreeSet<&'static str> {
         "/v1/sep24/transactions/{id}/complete", "/v1/sep24/transactions/{id}/kyc",
         "/v1/admin/dlq/retry", "/v1/admin/bridge/observations",
         "/v1/admin/cap-table/import-edgar", "/v1/admin/cap-table/reports/sign",
-        "/v1/admin/privacy/budget", "/v1/admin/slo/report",
+        "/v1/admin/privacy/budget", "/v1/admin/privacy/erase/{subject_id}", "/v1/admin/slo/report",
         "/v1/admin/forensics/replay",
         "/v1/admin/health/shadow", "/v1/meta/versions",
         "/graphql",

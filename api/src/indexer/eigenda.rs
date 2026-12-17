@@ -198,6 +198,74 @@ impl Disperser for HttpDisperser {
     }
 }
 
+/// Epoch-indexed BLS operator set commitment mirrored from `da-verifier`
+/// (issue #545).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperatorSetEpoch {
+    pub epoch: u64,
+    pub operator_set_hash: String,
+    pub operator_count: u32,
+    pub total_stake: u128,
+    pub activation_ledger: u32,
+}
+
+/// Deterministic SHA-256 commitment over an ordered BLS operator public key
+/// set and stake weights, matching `da-verifier::compute_operator_set_hash`.
+pub fn compute_operator_set_hash(
+    operator_pubkeys: &[[u8; 192]],
+    stake_weights: &[u64],
+) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"TESSERA-EIGENDA-OPERATOR-SET-V1");
+    hasher.update((operator_pubkeys.len() as u32).to_be_bytes());
+    for (i, pk) in operator_pubkeys.iter().enumerate() {
+        let w = stake_weights.get(i).copied().unwrap_or(0);
+        hasher.update(pk);
+        hasher.update(w.to_be_bytes());
+    }
+    format!("0x{}", hex::encode(hasher.finalize()))
+}
+
+/// Extract operator-set epoch metadata embedded in a disperser proof payload.
+pub fn extract_operator_epoch(proof: &Value, ledger_sequence: u64) -> Option<OperatorSetEpoch> {
+    let epoch = proof.get("epoch").and_then(Value::as_u64)?;
+    let stake_weights: Vec<u64> = proof
+        .get("stake_weights")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let total_stake: u128 = stake_weights.iter().map(|&w| u128::from(w)).sum();
+    let operator_count = proof
+        .get("operator_count")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .unwrap_or(stake_weights.len() as u32);
+    let operator_set_hash = proof
+        .get("operator_set_hash")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(b"TESSERA-EIGENDA-OPERATOR-SET-V1");
+            hasher.update(epoch.to_be_bytes());
+            for w in &stake_weights {
+                hasher.update(w.to_be_bytes());
+            }
+            format!("0x{}", hex::encode(hasher.finalize()))
+        });
+    let activation_ledger = proof
+        .get("activation_ledger")
+        .and_then(Value::as_u64)
+        .unwrap_or(ledger_sequence) as u32;
+    Some(OperatorSetEpoch {
+        epoch,
+        operator_set_hash,
+        operator_count,
+        total_stake,
+        activation_ledger,
+    })
+}
+
 /// Persisted proof record returned by `GET /v1/assets/:id/da-proof`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DaProof {
@@ -210,6 +278,8 @@ pub struct DaProof {
     pub quorum_threshold: u8,
     pub status: String,
     pub proof: Value,
+    #[serde(default)]
+    pub operator_epoch: Option<OperatorSetEpoch>,
     pub created_at: Option<String>,
 }
 
@@ -217,6 +287,16 @@ pub struct DaProof {
 pub trait ProofStore: Send + Sync {
     async fn put(&self, proof: &DaProof) -> Result<(), DaError>;
     async fn latest(&self, asset_id: u64) -> Result<Option<DaProof>, DaError>;
+
+    /// Persist an operator-set epoch rotation event observed from `da-verifier`.
+    async fn record_epoch(&self, _epoch: &OperatorSetEpoch) -> Result<(), DaError> {
+        Ok(())
+    }
+
+    /// Fetch the latest known operator-set epoch, if tracked by this store.
+    async fn latest_epoch(&self) -> Result<Option<OperatorSetEpoch>, DaError> {
+        Ok(None)
+    }
 }
 
 pub struct PgProofStore {
@@ -276,16 +356,20 @@ impl ProofStore for PgProofStore {
         let Some(row) = row else {
             return Ok(None);
         };
+        let proof_json: Value = row.try_get("proof").unwrap_or_else(|_| json!({}));
+        let ledger_sequence = row.try_get::<i64, _>("ledger_sequence").unwrap_or(0) as u64;
+        let operator_epoch = extract_operator_epoch(&proof_json, ledger_sequence);
         Ok(Some(DaProof {
             asset_id: row.try_get::<i64, _>("asset_id").unwrap_or(0) as u64,
-            ledger_sequence: row.try_get::<i64, _>("ledger_sequence").unwrap_or(0) as u64,
+            ledger_sequence,
             batch_header_hash: row.try_get("batch_header_hash").unwrap_or_default(),
             blob_index: row.try_get::<i64, _>("blob_index").unwrap_or(0) as u64,
             blob_hash: row.try_get("blob_hash").unwrap_or_default(),
             mmr_root: row.try_get("mmr_root").unwrap_or_default(),
             quorum_threshold: row.try_get::<i32, _>("quorum_threshold").unwrap_or(0) as u8,
             status: row.try_get("status").unwrap_or_default(),
-            proof: row.try_get("proof").unwrap_or_else(|_| json!({})),
+            proof: proof_json,
+            operator_epoch,
             created_at: None,
         }))
     }
@@ -361,6 +445,11 @@ pub async fn commit_snapshot<T: Serialize>(
         )));
     }
 
+    let operator_epoch = extract_operator_epoch(&confirmed.proof, ledger_sequence);
+    if let Some(ref ep) = operator_epoch {
+        store.record_epoch(ep).await?;
+    }
+
     let proof = DaProof {
         asset_id,
         ledger_sequence,
@@ -371,6 +460,7 @@ pub async fn commit_snapshot<T: Serialize>(
         quorum_threshold: reported_quorum,
         status: "confirmed".to_owned(),
         proof: confirmed.proof,
+        operator_epoch,
         created_at: None,
     };
     store.put(&proof).await?;

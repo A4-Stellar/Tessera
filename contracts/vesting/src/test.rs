@@ -127,6 +127,57 @@ fn future_start_and_full_duration_claims_are_bounded() {
     assert_eq!(token.balance(&beneficiary), 400);
 }
 
+#[test]
+fn oracle_milestone_unlocks_before_time_cliff_without_double_counting() {
+    let (env, admin, beneficiary, _treasury, vesting_id, token_id) = setup();
+    let oracle = Address::generate(&env);
+    let vesting = VestingContractClient::new(&env, &vesting_id);
+    let token = MockTokenClient::new(&env, &token_id);
+    let start = env.ledger().timestamp();
+    let milestone_id = soroban_sdk::BytesN::from_array(&env, &[7; 32]);
+    let id = vesting.create_hybrid_schedule(
+        &admin,
+        &beneficiary,
+        &start,
+        &50,
+        &100,
+        &1_000,
+        &true,
+        &oracle,
+        &milestone_id,
+        &300,
+    );
+
+    set_time(&env, start + 10);
+    vesting.complete_milestone(&oracle, &id, &milestone_id);
+    assert_eq!(vesting.claim_vested_tokens(&beneficiary, &id), 300);
+    set_time(&env, start + 50);
+    assert_eq!(vesting.claim_vested_tokens(&beneficiary, &id), 200);
+    assert_eq!(token.balance(&beneficiary), 500);
+}
+
+#[test]
+fn expired_claim_permit_is_rejected_before_signature_verification() {
+    let (env, admin, beneficiary, _treasury, vesting_id, _token_id) = setup();
+    let relayer = Address::generate(&env);
+    let vesting = VestingContractClient::new(&env, &vesting_id);
+    let start = env.ledger().timestamp();
+    let id = vesting.create_vesting_schedule(
+        &admin,
+        &beneficiary,
+        &start,
+        &0,
+        &100,
+        &100,
+        &false,
+    );
+    env.ledger().with_mut(|ledger| ledger.sequence_number = 2);
+    let signature = soroban_sdk::BytesN::from_array(&env, &[0; 64]);
+    let result = vesting.try_claim_with_permit(&beneficiary, &relayer, &id, &1, &signature);
+    assert!(result.is_err());
+    assert_eq!(vesting.permit_nonce(&beneficiary), 0);
+}
+
 // ========================================================================== //
 // GrantVaultContract (Milestone + Option Exercise + Auto-Clawback) Tests
 // ========================================================================== //

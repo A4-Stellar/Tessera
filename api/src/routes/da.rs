@@ -40,6 +40,13 @@ pub async fn da_proof(
         ));
     }
 
+    // Attach the latest known operator-set epoch (from the proof itself or
+    // from the store's rotated epoch state).
+    let operator_epoch = match proof.operator_epoch.clone() {
+        Some(ep) => Some(ep),
+        None => store.latest_epoch().await.unwrap_or(None),
+    };
+
     // Attach the MMR↔DA anchor when this node has one for the proof's ledger.
     let anchor = state.mmr.read().ok().and_then(|checkpoints| {
         checkpoints
@@ -58,6 +65,7 @@ pub async fn da_proof(
         "quorum_threshold": proof.quorum_threshold,
         "status": proof.status,
         "covers_full_snapshot": covers_full_snapshot,
+        "operator_epoch": operator_epoch,
         "proof": proof.proof,
         "mmr_da_anchor": anchor,
         "created_at": proof.created_at,

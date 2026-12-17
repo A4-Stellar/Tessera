@@ -84,11 +84,13 @@
 pub mod client;
 pub mod error;
 pub mod models;
+pub mod mmr;
 
 // Re-exports for convenience
 pub use client::{ClientConfig, TesseraClient};
 pub use error::{ApiErrorDetail, Result, TesseraError};
 pub use models::*;
+pub use mmr::{mmr_leaf_hash, sha256, verify_leaf};
 
 /// Library version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -43,6 +43,27 @@ pub struct Form4Holding {
     pub accession_number: String,
 }
 
+/// Form D offering details (Reg D private placement) (issue #588).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormDOffering {
+    pub cik: String,
+    pub form_type: String,
+    pub filing_date: String,
+    pub total_offering_amount: f64,
+    pub aggregate_non_accredited_investors: u32,
+    pub aggregate_accredited_investors: u32,
+    pub accession_number: String,
+}
+
+/// CUSIP/ISIN crosswalk entry for asset identification (issue #588).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetCrossref {
+    pub cusip: String,
+    pub isin: String,
+    pub stellar_asset_contract: String,
+    pub asset_id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EdgarError {
     #[error("not a Form 4 ownershipDocument")]
@@ -80,6 +101,52 @@ fn unescape(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+/// Parses a Form D offering summary (D/A amendments handled per latest submission).
+/// Extracts total offering amount and investor count thresholds for compliance alerting.
+pub fn parse_form_d(xml: &str, cik: &str, accession_number: &str) -> Result<FormDOffering, EdgarError> {
+    let doc = first(xml, "formData").ok_or(EdgarError::Format("not Form D XML".into()))?;
+    let form_type = first(doc, "formType")
+        .unwrap_or("D")
+        .to_string();
+    if !form_type.starts_with("D") {
+        return Err(EdgarError::NotForm4);
+    }
+
+    let total_offering = first(doc, "totalOfferingAmount")
+        .and_then(|s| s.replace(',', "").parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let non_accredited = first(doc, "aggregateNonAccreditedInvestors")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let accredited = first(doc, "aggregateAccreditedInvestors")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let filing_date = first(doc, "filingDate")
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(FormDOffering {
+        cik: normalize_cik(cik),
+        form_type,
+        filing_date,
+        total_offering_amount: total_offering,
+        aggregate_non_accredited_investors: non_accredited,
+        aggregate_accredited_investors: accredited,
+        accession_number: accession_number.to_string(),
+    })
+}
+
+/// Checks Form D compliance thresholds for Reg D offerings.
+/// Returns (is_506b_violation, is_12g_violation).
+pub fn check_form_d_compliance(offering: &FormDOffering) -> (bool, bool) {
+    // Reg D 506(b): max 35 non-accredited investors
+    let reg_506b_violation = offering.aggregate_non_accredited_investors > 35;
+    // Section 12(g): triggers at 2,000 total registered shareholders (accredited + non-accredited)
+    let total_investors = offering.aggregate_accredited_investors + offering.aggregate_non_accredited_investors;
+    let section_12g_violation = total_investors > 2000;
+    (reg_506b_violation, section_12g_violation)
 }
 
 /// Parses a Form 4 (or 4/A) `ownershipDocument`. Each reporting owner gets

@@ -5,7 +5,7 @@
 //! * `GET /v1/admin/privacy/budget`, the operator view of consumption.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -19,6 +19,9 @@ use crate::analytics::differential_privacy::{
 };
 use crate::indexer::AppState;
 use crate::models::ApiErrorBody;
+use crate::audit::erasure::{erase_subject, global_store};
+use crate::audit::erasure_keyring;
+use crate::services::db_handle;
 
 /// The caller's `X-API-Key`, if any.
 pub(crate) fn api_key(headers: &HeaderMap) -> Option<&str> {
@@ -102,6 +105,24 @@ pub struct BudgetReport {
     pub keys: Vec<BudgetUsage>,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct EraseResponse {
+    pub subject_id: String,
+    pub shredded: bool,
+}
+
+fn is_admin(headers: &HeaderMap) -> bool {
+    let expected = std::env::var("RWA_ADMIN_TOKEN").unwrap_or_default();
+    if expected.is_empty() {
+        return false;
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|supplied| token_matches(&expected, Some(supplied)))
+}
+
 /// `GET /v1/admin/privacy/budget` — per-key privacy-budget consumption.
 ///
 /// Requires `Authorization: Bearer <RWA_ADMIN_TOKEN>`.
@@ -150,6 +171,46 @@ pub async fn budget(
             .into_iter()
             .collect(),
         keys,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/admin/privacy/erase/{subject_id}",
+    tag = "Privacy",
+    params(("subject_id" = String, Path, description = "Subject whose encryption key should be erased")),
+    responses(
+        (status = 200, description = "Erasure result", body = EraseResponse),
+        (status = 401, description = "Admin authorization required"),
+        (status = 400, description = "Invalid subject id"),
+        (status = 503, description = "Durable erasure store unavailable")
+    )
+)]
+pub async fn erase(
+    headers: HeaderMap,
+    Path(subject_id): Path<String>,
+) -> Result<Json<EraseResponse>, (StatusCode, String)> {
+    if !is_admin(&headers) {
+        return Err((StatusCode::UNAUTHORIZED, "admin token required".to_string()));
+    }
+    if subject_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "subject_id must not be empty".to_string()));
+    }
+    let memory_shredded = erase_subject(global_store(), &subject_id);
+    let row_shredded = match db_handle::pool() {
+        Some(pool) => erasure_keyring::shred(pool, &subject_id)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("keyring shred failed: {error:?}"),
+                )
+            })?,
+        None => false,
+    };
+    Ok(Json(EraseResponse {
+        subject_id,
+        shredded: memory_shredded || row_shredded,
     }))
 }
 

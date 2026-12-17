@@ -483,3 +483,191 @@ fn transfer_from_enforces_allowance_expiry_and_amount() {
         Err(Ok(err(Error::AllowanceExpired)))
     );
 }
+
+#[test]
+fn hybrid_pq_mint_auth_replay_protection_and_cost_profile() {
+    use tessera_common::post_quantum::{
+        self, HybridPqProof, MlDsaOracleAttestation, SecurityLevel, VerificationMode,
+        ML_DSA_L3_PK_BYTES,
+    };
+
+    let f = Fixture::new(0);
+    let env = &f.env;
+    let token = &f.token;
+    let admin = &f.admin;
+    let recipient = &f.alice;
+    env.ledger().set_sequence_number(50);
+
+    let oracle_sk = SigningKey::from_bytes(&[0x44; 32]);
+    let oracle_pk = BytesN::from_array(env, &oracle_sk.verifying_key().to_bytes());
+    token.configure_pq_oracle(
+        admin,
+        &oracle_pk,
+        &VerificationMode::HybridOracleAttestation,
+    );
+
+    let issuer_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let issuer_pk = BytesN::from_array(env, &issuer_sk.verifying_key().to_bytes());
+    let mut ml_pk = Bytes::new(env);
+    for _ in 0..ML_DSA_L3_PK_BYTES {
+        ml_pk.push_back(0xD3);
+    }
+    let key_hash = token.register_pq_key(admin, &issuer_pk, &ml_pk, &SecurityLevel::L3);
+
+    let mint_amount: i128 = 500_000;
+    let tx_hash = token.pq_mint_tx_hash(recipient, &mint_amount);
+
+    let make_proof = |nonce: u64, expiry: u32| -> HybridPqProof {
+        extern crate alloc;
+        let classical_msg =
+            post_quantum::classical_signing_payload(env, &key_hash, &tx_hash, nonce, expiry);
+        let mut raw_c = alloc::vec![0u8; classical_msg.len() as usize];
+        classical_msg.copy_into_slice(&mut raw_c);
+        let ed25519_signature = BytesN::from_array(env, &issuer_sk.sign(&raw_c).to_bytes());
+
+        let mut attestation = MlDsaOracleAttestation {
+            key_hash: key_hash.clone(),
+            level: SecurityLevel::L3,
+            tx_hash: tx_hash.clone(),
+            nonce,
+            expiry_ledger: expiry,
+            oracle_signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let attest_msg = post_quantum::oracle_attestation_payload(env, &attestation);
+        let mut raw_a = alloc::vec![0u8; attest_msg.len() as usize];
+        attest_msg.copy_into_slice(&mut raw_a);
+        attestation.oracle_signature = BytesN::from_array(env, &oracle_sk.sign(&raw_a).to_bytes());
+
+        HybridPqProof {
+            ed25519_signature,
+            attestation,
+        }
+    };
+
+    // Expired attestation fails.
+    let expired = make_proof(1, 49);
+    assert_eq!(
+        token.try_mint_with_pq_auth(admin, recipient, &mint_amount, &expired),
+        Err(Ok(err(Error::PqAttestationExpired)))
+    );
+
+    // Valid L3 hybrid PQ mint succeeds well within Soroban CPU budget.
+    let proof = make_proof(1, 200);
+    env.cost_estimate().budget().reset_unlimited();
+    token.mint_with_pq_auth(admin, recipient, &mint_amount, &proof);
+    let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    assert!(
+        cpu < 10_000_000,
+        "mint_with_pq_auth used {cpu} CPU instructions"
+    );
+    assert_eq!(token.balance(recipient), mint_amount);
+
+    // Replay with the same nonce is rejected.
+    assert_eq!(
+        token.try_mint_with_pq_auth(admin, recipient, &mint_amount, &proof),
+        Err(Ok(err(Error::PqReplayDetected)))
+    );
+}
+
+#[test]
+fn partial_freeze_limits_transfers_and_preserves_full_balance_for_dividends() {
+    let f = Fixture::new(1_000);
+    f.token.transfer(&f.admin, &f.alice, &1_000);
+    let case_id = BytesN::from_array(&f.env, &[0xA1; 32]);
+
+    // Freeze 600 of Alice's 1,000 shares under court order.
+    f.token.freeze_partial(&f.admin, &f.alice, &600, &case_id);
+    assert_eq!(f.token.balance(&f.alice), 1_000);
+    assert_eq!(f.token.frozen_balance(&f.alice), 600);
+    assert_eq!(f.token.available_balance(&f.alice), 400);
+    assert_eq!(f.token.total_supply(), 1_000);
+
+    // Transferring more than available (401 > 400) is blocked with BalanceFrozen.
+    assert_eq!(
+        f.token.try_transfer(&f.alice, &f.bob, &401),
+        Err(Ok(err(Error::BalanceFrozen)))
+    );
+    // Burning more than available is also blocked.
+    assert_eq!(
+        f.token.try_burn(&f.alice, &401),
+        Err(Ok(err(Error::BalanceFrozen)))
+    );
+
+    // Transferring the exact available balance (400) succeeds.
+    f.token.transfer(&f.alice, &f.bob, &400);
+    assert_eq!(f.token.balance(&f.alice), 600);
+    assert_eq!(f.token.frozen_balance(&f.alice), 600);
+    assert_eq!(f.token.available_balance(&f.alice), 0);
+    assert_eq!(f.token.balance(&f.bob), 400);
+    assert_eq!(f.token.total_supply(), 1_000);
+}
+
+#[test]
+fn dual_control_clawback_enforces_guardian_approval_timelock_and_supply_conservation() {
+    let f = Fixture::new(1_000);
+    f.env.ledger().set_sequence_number(100);
+    f.token.transfer(&f.admin, &f.alice, &1_000);
+
+    let guardian = Address::generate(&f.env);
+    let treasury = Address::generate(&f.env);
+    f.token.configure_clawback(&f.admin, &guardian, &50);
+
+    // Partially freeze 700 shares of Alice first.
+    let case_id = BytesN::from_array(&f.env, &[0xB2; 32]);
+    f.token.freeze_partial(&f.admin, &f.alice, &700, &case_id);
+
+    let cid = String::from_str(&f.env, "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi");
+    let prop_id = f
+        .token
+        .propose_clawback(&f.admin, &f.alice, &treasury, &600, &cid);
+
+    // Cannot execute before guardian approval.
+    assert_eq!(
+        f.token.try_execute_clawback(&f.admin, &prop_id),
+        Err(Ok(err(Error::ClawbackNotApproved)))
+    );
+
+    // Non-guardian cannot approve.
+    assert_eq!(
+        f.token.try_approve_clawback(&f.bob, &prop_id),
+        Err(Ok(err(Error::Unauthorized)))
+    );
+
+    // Guardian approves at ledger 100 -> executable at ledger 150.
+    f.token.approve_clawback(&guardian, &prop_id);
+    let prop = f.token.get_clawback_proposal(&prop_id).unwrap();
+    assert_eq!(prop.status, ClawbackStatus::Approved);
+    assert_eq!(prop.executable_at_ledger, 150);
+
+    // Cannot execute before dispute timelock expires.
+    f.env.ledger().set_sequence_number(149);
+    assert_eq!(
+        f.token.try_execute_clawback(&f.admin, &prop_id),
+        Err(Ok(err(Error::ClawbackTimelockActive)))
+    );
+
+    // Execute at ledger 150: moves 600 shares, preserves total_supply, clamps frozen_balance to 400.
+    f.env.ledger().set_sequence_number(150);
+    f.token.execute_clawback(&f.admin, &prop_id);
+    assert_eq!(f.token.balance(&f.alice), 400);
+    assert_eq!(f.token.balance(&treasury), 600);
+    assert_eq!(f.token.total_supply(), 1_000);
+    assert_eq!(f.token.frozen_balance(&f.alice), 400);
+    assert_eq!(f.token.available_balance(&f.alice), 0);
+    assert_eq!(
+        f.token.get_clawback_proposal(&prop_id).unwrap().status,
+        ClawbackStatus::Executed
+    );
+
+    // Cancellation during dispute window blocks execution.
+    let prop2 = f
+        .token
+        .propose_clawback(&f.admin, &f.alice, &treasury, &200, &cid);
+    f.token.approve_clawback(&guardian, &prop2);
+    f.token.cancel_clawback(&guardian, &prop2);
+    f.env.ledger().set_sequence_number(300);
+    assert_eq!(
+        f.token.try_execute_clawback(&f.admin, &prop2),
+        Err(Ok(err(Error::ClawbackNotApproved)))
+    );
+}

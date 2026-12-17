@@ -90,9 +90,7 @@ impl AmmPositionNft {
             liquidity,
         };
         env.storage().persistent().set(&key, &nft);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, 17_280, 535_680);
+        env.storage().persistent().extend_ttl(&key, 17_280, 535_680);
         env.events().publish(
             (symbol_short!("mint"), to),
             (position_id, tick_lower, tick_upper, liquidity),
@@ -128,9 +126,7 @@ impl AmmPositionNft {
             .unwrap_or_else(|| panic_with_error!(env, PositionNftError::PositionNotFound));
         nft.liquidity = liquidity;
         env.storage().persistent().set(&key, &nft);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, 17_280, 535_680);
+        env.storage().persistent().extend_ttl(&key, 17_280, 535_680);
     }
 
     /// Current owner of a position NFT.

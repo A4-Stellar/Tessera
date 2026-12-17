@@ -58,6 +58,11 @@ jobs:
         run: cargo build --release
       - name: Build with locked lockfile
         run: cargo build --locked
+      - name: Benchmarks
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo bench --bench api_pipeline --bench rocksdb_history -- --save-baseline pr-${{ github.sha }}
+          python3 ../scripts/check_benchmark_regression.py
 
   testnet-integration:
     # Opt-in only: never runs on push/PR, only on the daily schedule or a

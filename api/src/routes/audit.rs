@@ -16,8 +16,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::ApiError;
-use crate::audit::{AnchorRecord, AuditAction, AuditEntry, AuditVerificationResult, MerkleProof};
 use crate::audit::mmr::AuditMmrProofResponse;
+use crate::audit::{AnchorRecord, AuditAction, AuditEntry, AuditVerificationResult, MerkleProof};
 use crate::indexer::AppState;
 
 const DEFAULT_PAGE_SIZE: usize = 50;
@@ -164,9 +164,7 @@ pub async fn mmr_proof(
         .await
         .map(Json)
         .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "Audit MMR proof for sequence {sequence} not found"
-            ))
+            ApiError::NotFound(format!("Audit MMR proof for sequence {sequence} not found"))
         })
 }
 

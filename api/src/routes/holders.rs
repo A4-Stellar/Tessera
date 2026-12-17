@@ -13,8 +13,10 @@ use super::ApiError;
 use crate::analytics::differential_privacy::{
     clipped_transfer_volume_24h, Aggregate, PrivateEndpoint,
 };
-use crate::indexer::AppState;
-use crate::models::{AddressHolding, Holder};
+use std::collections::BTreeMap;
+
+use crate::indexer::{parse_i128, xdr_parser::split_available_and_frozen, AppState};
+use crate::models::{AddressHolding, Event};
 
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 100;
@@ -32,6 +34,53 @@ pub struct HolderQuery {
     pub at_ledger: Option<u32>,
 }
 
+/// API response row for `GET /assets/:id/holders`, exposing total `balance`
+/// alongside court-order `frozen_balance` and transferable `available_balance`
+/// (Issue #542).
+#[derive(Debug, Clone, Serialize)]
+pub struct HolderBalanceView {
+    pub address: String,
+    /// Total balance in base units (raw i128, as a string) — includes frozen shares.
+    pub balance: String,
+    /// Transferable balance (`balance - frozen_balance`).
+    pub available_balance: String,
+    /// Balance locked by an active court-order partial freeze.
+    pub frozen_balance: String,
+    /// Share of total supply, 0–100 with two decimals.
+    pub share_percent: f64,
+}
+
+fn frozen_balances_for_contract(
+    events: &[Event],
+    token_contract: &str,
+    at_ledger: Option<u32>,
+) -> BTreeMap<String, i128> {
+    let mut frozen: BTreeMap<String, i128> = BTreeMap::new();
+    for event in events {
+        if event.contract != token_contract {
+            continue;
+        }
+        if let Some(limit_ledger) = at_ledger {
+            if event.ledger > limit_ledger {
+                continue;
+            }
+        }
+        if event.event_type == "freeze" {
+            let account = event.data["account"]
+                .as_str()
+                .or_else(|| event.data["address"].as_str());
+            let amount = event.data["frozen_amount"]
+                .as_str()
+                .map(parse_i128)
+                .or_else(|| event.data["frozen_amount"].as_i64().map(i128::from));
+            if let (Some(addr), Some(amt)) = (account, amount) {
+                frozen.insert(addr.to_string(), amt.max(0));
+            }
+        }
+    }
+    frozen
+}
+
 /// Holder list for an asset, sorted by balance descending.
 #[utoipa::path(
     get,
@@ -47,7 +96,7 @@ pub async fn list(
     State(state): State<AppState>,
     Path(id): Path<u64>,
     Query(query): Query<HolderQuery>,
-) -> Result<Json<Vec<Holder>>, ApiError> {
+) -> Result<Json<Vec<HolderBalanceView>>, ApiError> {
     let snap = state.snapshot();
     let Some(asset) = snap.asset(id) else {
         return Err(ApiError::NotFound(format!("no asset with id {id}")));
@@ -55,18 +104,30 @@ pub async fn list(
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(MAX_PAGE_SIZE);
     let all = match query.at_ledger {
-        Some(ledger) => super::time_travel::holders_at(
-            &snap.events,
-            &asset.token_contract,
-            &asset.total_supply,
-            ledger,
-        ),
+        Some(ledger) => {
+            let events = super::time_travel::events_through(&snap.events, &asset.token_contract, ledger)
+                .map_err(|e| ApiError::Unavailable(format!("archive read failed: {e:?}")))?;
+            super::time_travel::holders_at(&events, &asset.token_contract, &asset.total_supply, ledger)
+        }
         None => snap.holders.get(&id).cloned().unwrap_or_default(),
     };
+    let frozen_map = frozen_balances_for_contract(&snap.events, &asset.token_contract, query.at_ledger);
     let holders = all
         .into_iter()
         .skip(offset)
         .take(limit)
+        .map(|h| {
+            let total = parse_i128(&h.balance);
+            let raw_frozen = frozen_map.get(&h.address).copied().unwrap_or(0);
+            let (available, frozen) = split_available_and_frozen(total, raw_frozen);
+            HolderBalanceView {
+                address: h.address,
+                balance: h.balance,
+                available_balance: available.to_string(),
+                frozen_balance: frozen.to_string(),
+                share_percent: h.share_percent,
+            }
+        })
         .collect();
     Ok(Json(holders))
 }
@@ -135,7 +196,11 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
 
     let query = match state
         .privacy
-        .begin(PrivateEndpoint::Holders, api_key(headers), PRIVATE_AGGREGATES)
+        .begin(
+            PrivateEndpoint::Holders,
+            api_key(headers),
+            PRIVATE_AGGREGATES,
+        )
         .await
     {
         Ok(query) => query,
@@ -156,7 +221,9 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
         holder_count: query.release_count(Aggregate::HolderCount, holder_count, &mut rng),
         transfer_volume_24h: format!(
             "{:.0}",
-            query.release(Aggregate::TransferVolume, volume, &mut rng).round()
+            query
+                .release(Aggregate::TransferVolume, volume, &mut rng)
+                .round()
         ),
         noisy: true,
     };
@@ -357,5 +424,63 @@ mod tests {
         assert_eq!(holdings.len(), 2);
         assert_eq!(holdings[0].asset_id, 1);
         assert_eq!(holdings[1].asset_id, 2);
+    }
+
+    #[tokio::test]
+    async fn list_exposes_available_vs_frozen_balance_from_freeze_events() {
+        let mut snap = Snapshot::default();
+        let a = asset(1);
+        let token_contract = a.token_contract.clone();
+        snap.assets.push(a);
+        snap.holders.insert(
+            1,
+            vec![
+                crate::models::Holder {
+                    address: "GALICE".to_string(),
+                    balance: "1000".to_string(),
+                    share_percent: 60.0,
+                },
+                crate::models::Holder {
+                    address: "GBOB".to_string(),
+                    balance: "500".to_string(),
+                    share_percent: 40.0,
+                },
+            ],
+        );
+        snap.events.push(crate::models::Event {
+            id: 1,
+            contract: token_contract,
+            event_type: "freeze".to_string(),
+            ledger: 120,
+            timestamp: None,
+            data: serde_json::json!({
+                "account": "GALICE",
+                "frozen_amount": "600",
+            }),
+        });
+        let state = state_with(snap);
+
+        let holders = list(
+            State(state),
+            Path(1),
+            Query(HolderQuery {
+                offset: None,
+                limit: None,
+                at_ledger: None,
+            }),
+        )
+        .await
+        .expect("asset exists")
+        .0;
+
+        assert_eq!(holders.len(), 2);
+        assert_eq!(holders[0].address, "GALICE");
+        assert_eq!(holders[0].balance, "1000");
+        assert_eq!(holders[0].frozen_balance, "600");
+        assert_eq!(holders[0].available_balance, "400");
+        assert_eq!(holders[1].address, "GBOB");
+        assert_eq!(holders[1].balance, "500");
+        assert_eq!(holders[1].frozen_balance, "0");
+        assert_eq!(holders[1].available_balance, "500");
     }
 }

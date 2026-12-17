@@ -82,7 +82,7 @@ pub struct Asset {
 }
 
 /// A single holder of an asset token.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ToSchema)]
 pub struct Holder {
     pub address: String,
     /// Balance in base units (raw i128, as a string).
