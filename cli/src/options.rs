@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 use crate::error::CliError;
 
@@ -172,6 +173,60 @@ fn normalize(value: &str) -> String {
         .trim()
         .to_ascii_lowercase()
         .replace(['_', ' ', '-', '+'], "")
+}
+
+/// Compare a live contract instance/WASM against the local schema.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UpgradeCheckArgs {
+    #[arg(long, help = "Contract name in the local schema/budget registry")]
+    pub contract: String,
+    #[arg(long, help = "Soroban RPC endpoint")]
+    pub rpc: String,
+    #[arg(long, help = "Deployed contract id (C… strkey)")]
+    pub contract_id: String,
+}
+
+/// Run all local pre-deployment checks and emit unified JSON/SARIF.
+#[derive(Debug, Clone, clap::Args)]
+pub struct VerifyArgs {
+    #[arg(long, help = "Restrict checks to one contract")]
+    pub contract: Option<String>,
+    #[arg(long, help = "Directory containing built .wasm files")]
+    pub wasm_dir: Option<PathBuf>,
+    #[arg(long, help = "Write the report to a file instead of stdout")]
+    pub output: Option<PathBuf>,
+    #[arg(long, help = "Emit SARIF 2.1.0 instead of JSON")]
+    pub sarif: bool,
+    #[arg(long, help = "Skip `cargo test`")]
+    pub skip_tests: bool,
+    #[arg(long, help = "Skip the Soroban AST reentrancy scanner")]
+    pub skip_ast: bool,
+    #[arg(long, help = "Additionally run `cargo kani` proofs")]
+    pub kani: bool,
+    #[arg(long, help = "Additionally run mutation testing")]
+    pub mutation: bool,
+}
+
+/// Prepare a threshold-signed contract deployment via the MPC signer.
+#[derive(Debug, Clone, clap::Args)]
+pub struct DeployArgs {
+    #[arg(long, help = "Contract name being deployed")]
+    pub contract: String,
+    #[arg(long, help = "Signer backend; only 'mpc' is supported")]
+    pub signer: String,
+    #[arg(long, help = "Soroban RPC endpoint")]
+    pub rpc: String,
+    #[arg(long, help = "Path to the built .wasm file")]
+    pub wasm: PathBuf,
+    #[arg(long, help = "Source account (G… strkey)")]
+    pub source: String,
+    #[arg(
+        long,
+        help = "MPC signer HTTP endpoint (defaults to RWA_MPC_SIGNER_URL)"
+    )]
+    pub signer_url: Option<String>,
+    #[arg(long, help = "Prepare and print the deploy payload without submitting")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]

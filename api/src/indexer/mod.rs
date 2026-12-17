@@ -14,13 +14,14 @@
 
 #[expect(
     dead_code,
-    reason = "archive planning is staged until the object-storage worker is wired"
+    reason = "archive planning helpers are staged; the Parquet reader is used by time-travel routes"
 )]
 pub mod archive;
 pub mod cloudflare_invalidator;
 pub mod diagnostics;
 pub mod dlq;
 pub mod event_decoder;
+pub mod flink_pipeline;
 pub mod schema_registry;
 #[cfg_attr(
     not(test),
@@ -257,6 +258,17 @@ pub struct AppState {
     /// Differential privacy for aggregate endpoints (issue #26). Disabled
     /// until `main` installs the configured engine.
     pub privacy: Arc<crate::analytics::differential_privacy::PrivacyEngine>,
+    /// Shared two-tier response cache (L1 DashMap + L2 Redis). The Pub/Sub
+    /// invalidator and the Axum cache middleware use the same instance.
+    pub response_cache: Arc<crate::cache::ResponseCache>,
+    /// Shared live-RPC compliance checker with per-contract circuit breakers
+    /// (used by the batched compliance endpoint).
+    pub allowed_checker: Arc<crate::routes::batch_compliance::AllowedChecker>,
+    /// Optional indexed RocksDB store for time-travel snapshots. Opened by
+    /// `main` when `RWA_LEDGER_DB_PATH` is configured.
+    pub ledger_store: Option<Arc<crate::storage::rocksdb::RocksLedger>>,
+    /// Per-client once-per-hour limiter for the admin forensics endpoint.
+    pub replay_limiter: Arc<crate::routes::forensics::ReplayLimiter>,
     /// Independent shadow indexer: separate RPC endpoint and snapshot, diffed
     /// against the primary snapshot every 60 seconds.
     pub shadow: Arc<shadow::ShadowIndexer>,
@@ -276,7 +288,7 @@ impl AppState {
         )));
         AppState {
             inner: Arc::new(ArcSwap::from(Arc::new(Snapshot::default()))),
-            config: Arc::new(config),
+            config: Arc::new(config.clone()),
             metrics,
             audit: Arc::new(crate::audit::AuditLog::new()),
             anomalies: Arc::new(crate::services::anomaly_detector::AnomalyDetector::default()),
@@ -287,6 +299,12 @@ impl AppState {
             node_role: tokio::sync::watch::channel(NodeRole::Leader).1,
             mmr: Arc::default(),
             privacy: Arc::new(crate::analytics::differential_privacy::PrivacyEngine::disabled()),
+            response_cache: Arc::new(crate::cache::ResponseCache::from_env()),
+            allowed_checker: Arc::new(crate::routes::batch_compliance::AllowedChecker::new(
+                rpc_client::RpcClient::new(config.rpc_urls.clone(), config.read_source.clone()),
+            )),
+            ledger_store: None,
+            replay_limiter: Arc::new(crate::routes::forensics::ReplayLimiter::default()),
             shadow,
             schemas: Arc::new(schema_registry::InMemorySchemaRegistry::default()),
             persistent_schemas: None,
@@ -381,8 +399,10 @@ pub enum IndexError {
 impl IndexError {
     /// Whether this error is worth retrying: network/HTTP-level failures and
     /// RPC-side errors (e.g. a node returning "busy" or a 502) are typically
-    /// transient. XDR, strkey and decode errors stem from our own request or
-    /// response handling and will fail identically on every attempt.
+    /// transient. `RateLimited` is deliberately excluded: the node supplied a
+    /// `Retry-After`, which the poll loop honours instead of retrying in place.
+    /// XDR, strkey and decode errors stem from our own request or response
+    /// handling and will fail identically on every attempt.
     fn is_transient(&self) -> bool {
         matches!(
             self,
@@ -415,7 +435,7 @@ fn account_muxed(strkey: &str) -> Result<xdr::MuxedAccount, IndexError> {
 }
 
 /// An `ScVal::Address` from a G… or C… strkey.
-fn address_scval(strkey: &str) -> Result<xdr::ScVal, IndexError> {
+pub(crate) fn address_scval(strkey: &str) -> Result<xdr::ScVal, IndexError> {
     if strkey.starts_with('C') {
         Ok(xdr::ScVal::Address(xdr::ScAddress::Contract(contract_id(
             strkey,
@@ -643,9 +663,22 @@ pub struct Indexer {
     /// depends on an admin-configured mapping rather than a decoded
     /// on-chain fact.
     price_feed: price_feed::PriceFeedClient,
+    /// Redis client used to publish cache purges when an asset's indexed
+    /// ledger state changes. `None` when no Redis URL is configured (the
+    /// cache then degrades to L1-only with TTL/ETag expiry).
+    purge_client: Option<redis::Client>,
     /// Fetches a contract's ABI with `soroban contract inspect` when a new
     /// WASM hash is observed by [`Self::sync_event_schemas`].
     abi_inspector: schema_registry::CliAbiInspector,
+}
+
+/// Redis client for cross-replica cache invalidation. Reuses the rate-limit
+/// Redis URL as a fallback so a single-node deployment needs one variable.
+fn purge_redis_client() -> Option<redis::Client> {
+    std::env::var("RWA_CACHE_REDIS_URL")
+        .or_else(|_| std::env::var("RWA_RATE_LIMIT_REDIS_URL"))
+        .ok()
+        .and_then(|url| redis::Client::open(url).ok())
 }
 
 impl Indexer {
@@ -656,6 +689,7 @@ impl Indexer {
             state,
             dividend_cache: Mutex::new(HashMap::new()),
             price_feed: price_feed::PriceFeedClient::new(price_feed::PriceFeedConfig::from_env()),
+            purge_client: purge_redis_client(),
             abi_inspector: schema_registry::CliAbiInspector::default(),
         }
     }
@@ -986,6 +1020,25 @@ impl Indexer {
 
         self.checkpoint(latest_ledger, &holders_map).await;
 
+        // Cross-replica cache invalidation: an asset's cached responses are
+        // only valid for the ledger state they were built from. Compare the
+        // freshly indexed assets against the previous snapshot and purge
+        // every changed id, locally and on the other replicas over Pub/Sub.
+        let changed_assets: Vec<String> = assets
+            .iter()
+            .filter(|asset| {
+                prev.asset(asset.id).is_none_or(|before| {
+                    before.indexed_at_ledger != asset.indexed_at_ledger
+                        || before.total_supply != asset.total_supply
+                        || before.valuation_cents != asset.valuation_cents
+                        || before.holders != asset.holders
+                        || before.paused != asset.paused
+                        || before.active != asset.active
+                })
+            })
+            .map(|asset| asset.id.to_string())
+            .collect();
+
         // Issue #41: Push invalidated contract IDs to Cloudflare KV edge cache
         if let Some(cf_cfg) = cloudflare_invalidator::CloudflareKvConfig::from_env() {
             let mut invalidated: Vec<String> = Vec::new();
@@ -1025,6 +1078,25 @@ impl Indexer {
             diagnostics: diagnostics_map,
             stats,
         });
+
+        for asset_id in &changed_assets {
+            self.state.response_cache.purge_asset(asset_id);
+        }
+        if !changed_assets.is_empty() {
+            if let Some(client) = &self.purge_client {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    for asset_id in changed_assets {
+                        if let Err(error) =
+                            crate::cache::pubsub_invalidator::publish_purge(&client, &asset_id)
+                                .await
+                        {
+                            tracing::warn!(%error, %asset_id, "cache purge publish failed");
+                        }
+                    }
+                });
+            }
+        }
         Ok(count)
     }
 
@@ -1712,6 +1784,8 @@ mod tests {
                 .saturating_mul(1u32 << (attempt - 1).min(4))
                 .min(RETRY_MAX_DELAY);
         }
+        // Endpoint circuit-breaker backoff can add a few seconds after
+        // consecutive failures, so the bound includes that component too.
         assert!(
             started.elapsed() < max_backoff * 12,
             "backoff should stay within the jittered bound, took {:?}",

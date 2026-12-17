@@ -12,7 +12,7 @@ mod analytics;
 pub mod audit;
 #[expect(
     dead_code,
-    reason = "cache policy helpers are staged until response-cache integration"
+    reason = "stampede lock-key helpers remain available for future Redis-lock coordination and are covered by unit tests"
 )]
 mod cache;
 mod cluster;
@@ -116,6 +116,14 @@ async fn main() {
         }
     }
 
+    // Time-travel queries use a local RocksDB snapshot index when configured,
+    // falling back to the archived Parquet tier beyond the retention horizon.
+    if let Ok(path) = std::env::var("RWA_LEDGER_DB_PATH") {
+        match storage::rocksdb::RocksLedger::open(&path) {
+            Ok(store) => state.ledger_store = Some(Arc::new(store)),
+            Err(error) => tracing::warn!(%error, %path, "time-travel RocksDB index disabled"),
+        }
+    }
     // Issues #475/#476: bridge and cap-table compliance alerts go to the
     // webhook service when an endpoint is configured.
     if let Ok(url) = std::env::var("RWA_ALERT_WEBHOOK_URL") {
@@ -270,6 +278,34 @@ async fn main() {
         }
     }
 
+    // Response-cache invalidation over Redis Pub/Sub. Every replica
+    // subscribes; when the leader's indexer publishes `purge:<asset_id>` all
+    // nodes drop the affected entries from their L1 cache within milliseconds.
+    // A disconnect is retried so a transient Redis restart doesn't permanently
+    // disable invalidation.
+    if let Ok(cache_url) =
+        std::env::var("RWA_CACHE_REDIS_URL").or_else(|_| std::env::var("RWA_RATE_LIMIT_REDIS_URL"))
+    {
+        match redis::Client::open(cache_url) {
+            Ok(client) => {
+                let response_cache = state.response_cache.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if let Err(error) = cache::pubsub_invalidator::run_invalidator(
+                            client.clone(),
+                            response_cache.clone(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "cache invalidator disconnected; reconnecting");
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+            }
+            Err(error) => tracing::warn!(%error, "cache invalidation disabled: invalid Redis URL"),
+        }
+    }
     // Issue #468: in sandbox mode expose a separate pool for RLS-scoped
     // reset/status endpoints. The role must not be BYPASSRLS/SUPERUSER, or the
     // tenant policies in 0005 would be silently bypassed.

@@ -1,137 +1,139 @@
-//! Contract event replay and state reconstruction for audit forensics (Issue #83).
+//! `POST /v1/admin/forensics/replay` — admin-only historical state diffing.
 //!
-//! Exposes:
-//! - `GET /v1/admin/forensics/replay?from_ledger=N&to_ledger=M&contract_id=...&dry_run=true`
-//!
-//! Features:
-//! 1. Fetches Soroban contract events for `[from_ledger, to_ledger]`.
-//! 2. Re-applies each event to a fresh in-memory state machine (`indexer::state_reconstitution`) independently of live state.
-//! 3. Diffs reconstructed state against current indexed state at ledger M, returning structured discrepancies.
-//! 4. Requires admin JWT and rate limits to 1 request / hour.
-//! 5. Canonicalizes and signs report with platform key and stores to IPFS (unless `dry_run` is set).
+//! Reconstructs an asset's holder state between two ledgers with the live
+//! [`StateReconstructor`] and returns the ordered key/value changes plus the
+//! commitment hash at each end. Access requires either the static admin bearer
+//! token or an HS256 JWT with an admin role, and is limited to once per hour
+//! per client (Redis-backed when configured).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
     Json,
 };
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
 
-use super::dlq::token_matches;
 use super::ApiError;
 use crate::indexer::state_reconstitution::{
-    CanonicalSha256Hasher, ReconstitutedState, StateChange, StateCommitmentHasher, StateEntries,
-    StateHash, StateReconstructor,
+    CanonicalSha256Hasher, StateChange, StateCommitmentHasher, StateEntries, StateReconstructor,
 };
 use crate::indexer::AppState;
-use crate::models::ApiErrorBody;
+use crate::middleware::rate_limit::{RateLimiter, RedisRateLimiter};
 
-/// Rate limit: 1 request per hour = 3600 seconds.
-pub const FORENSICS_RATE_LIMIT_SECONDS: u64 = 3600;
-
-/// Static timestamp of last successful forensic replay execution (epoch seconds).
-static LAST_FORENSICS_RUN: AtomicU64 = AtomicU64::new(0);
+/// Upper bound on the reconstructed ledger window (keeps a replay bounded).
+pub const MAX_REPLAY_WINDOW: u32 = 64;
+const FORENSICS_RATE_LIMIT: u64 = 1;
+const FORENSICS_WINDOW_SECS: u64 = 3_600;
 
 #[derive(Debug, Deserialize)]
-pub struct ForensicsReplayQuery {
+pub struct ReplayQuery {
+    pub asset_id: u64,
     pub from_ledger: u32,
     pub to_ledger: u32,
-    pub contract_id: String,
-    #[serde(default)]
-    pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StateDiscrepancy {
-    pub key_hex: String,
-    pub expected_value_hex: Option<String>,
-    pub actual_value_hex: Option<String>,
-    pub discrepancy_type: String,
-    pub affected_ledger: u32,
+#[derive(Debug, Serialize)]
+pub struct StateChangeRecord {
+    pub key: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ForensicsReport {
-    pub report_id: String,
-    pub contract_id: String,
-    pub from_ledger: u32,
-    pub to_ledger: u32,
-    pub total_events_replayed: usize,
-    pub total_ledgers_scanned: u32,
-    pub dry_run: bool,
-    pub discrepancies: Vec<StateDiscrepancy>,
-    pub match_count: usize,
-    pub mismatch_count: usize,
-    pub state_hash_reconstructed: String,
-    pub state_hash_live: String,
-    pub state_matches: bool,
-    pub generated_at_utc: String,
-    pub platform_signature: Option<String>,
-    pub ipfs_cid: Option<String>,
+pub struct ReplayLimiter {
+    redis: Option<RedisRateLimiter>,
+    local: Arc<DashMap<String, Instant>>,
 }
 
-/// Reset rate limiter for testing.
-#[cfg(test)]
-pub fn reset_rate_limit_for_tests() {
-    LAST_FORENSICS_RUN.store(0, Ordering::SeqCst);
+impl Default for ReplayLimiter {
+    fn default() -> Self {
+        Self {
+            redis: std::env::var("RWA_RATE_LIMIT_REDIS_URL")
+                .ok()
+                .and_then(|url| RedisRateLimiter::new(&url).ok()),
+            local: Arc::new(DashMap::new()),
+        }
+    }
 }
 
-/// Replay contract events and reconstruct state for audit forensics.
-pub async fn replay_forensics(
-    headers: HeaderMap,
-    State(state): State<AppState>,
-    Query(query): Query<ForensicsReplayQuery>,
-) -> Result<Response, ApiError> {
-    // 1. Verify Admin JWT / Bearer Token
-    let expected = std::env::var("RWA_ADMIN_TOKEN").unwrap_or_default();
+impl ReplayLimiter {
+    /// One request per hour per client. The Redis sliding window is shared by
+    /// all replicas; the in-memory map is only used when Redis is not configured.
+    pub async fn check(&self, client: &str) -> Result<(), ApiError> {
+        let key = format!("forensics:{client}");
+        if let Some(limiter) = &self.redis {
+            let (allowed, retry_after) = limiter
+                .check(&key, FORENSICS_RATE_LIMIT, FORENSICS_WINDOW_SECS)
+                .await
+                .map_err(|error| {
+                    ApiError::Unavailable(format!("rate limiter unavailable: {error}"))
+                })?;
+            if !allowed {
+                return Err(ApiError::TooManyRequests(format!(
+                    "replay allowed once per hour; retry in {}s",
+                    retry_after.unwrap_or(FORENSICS_WINDOW_SECS)
+                )));
+            }
+            return Ok(());
+        }
+        let mut entry = self.local.entry(key).or_insert_with(|| {
+            Instant::now() - std::time::Duration::from_secs(FORENSICS_WINDOW_SECS + 1)
+        });
+        if entry.elapsed() < std::time::Duration::from_secs(FORENSICS_WINDOW_SECS) {
+            return Err(ApiError::TooManyRequests(
+                "replay allowed once per hour".to_string(),
+            ));
+        }
+        *entry = Instant::now();
+        Ok(())
+    }
+}
+
+/// Accept the configured static admin token or a signed HS256 admin JWT.
+pub fn verify_admin(headers: &HeaderMap) -> Result<(), ApiError> {
     let supplied = headers
-        .get(header::AUTHORIZATION)
+        .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
 
-    if !token_matches(&expected, supplied) {
-        return Err(ApiError::Unauthorized("admin token required".into()));
+    let admin_token = std::env::var("RWA_ADMIN_TOKEN").unwrap_or_default();
+    if !admin_token.is_empty() && super::dlq::token_matches(&admin_token, supplied) {
+        return Ok(());
     }
-
-    // 2. Validate Ledger Range
-    if query.from_ledger == 0 || query.to_ledger < query.from_ledger {
-        return Err(ApiError::BadRequest(format!(
-            "invalid ledger range: from_ledger ({}) must be > 0 and <= to_ledger ({})",
-            query.from_ledger, query.to_ledger
-        )));
+    let secret = std::env::var("RWA_ADMIN_JWT_SECRET").unwrap_or_default();
+    if !secret.is_empty()
+        && supplied.is_some_and(|token| verify_hs256_jwt(token, secret.as_bytes()))
+    {
+        return Ok(());
     }
+    Err(ApiError::Unauthorized(
+        "admin token or admin JWT required".to_string(),
+    ))
+}
 
-    if query.contract_id.trim().is_empty() {
-        return Err(ApiError::BadRequest("contract_id must not be empty".into()));
+/// Minimal HS256 JWT verifier (header/payload/signature), avoiding a new
+/// dependency for a single admin endpoint. `exp` and an admin claim are both
+/// enforced.
+fn verify_hs256_jwt(token: &str, secret: &[u8]) -> bool {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
     }
-
-    // 3. Enforce Rate Limit: 1 request / hour
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let last_run = LAST_FORENSICS_RUN.load(Ordering::SeqCst);
-    if last_run > 0 && now.saturating_sub(last_run) < FORENSICS_RATE_LIMIT_SECONDS {
-        let retry_after = FORENSICS_RATE_LIMIT_SECONDS.saturating_sub(now.saturating_sub(last_run));
-        let body = Json(ApiErrorBody {
-            error: "rate_limited".into(),
-            message: format!("forensics replay is rate limited to 1 request per hour; retry after {retry_after}s"),
-        });
-        let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
-        response.headers_mut().insert(
-            header::RETRY_AFTER,
-            header::HeaderValue::from_str(&retry_after.to_string()).unwrap(),
-        );
-        return Ok(response);
+    let Some(header_bytes) = base64url_decode(header) else {
+        return false;
+    };
+    if !String::from_utf8_lossy(&header_bytes).contains("HS256") {
+        return false;
     }
 
     // 4. Collect Contract Events from Event Store / Snapshot
@@ -173,6 +175,29 @@ pub async fn replay_forensics(
     for ev in events.iter() {
         events_by_ledger.entry(ev.ledger).or_default().push(ev.clone());
     }
+    let Some(payload_bytes) = base64url_decode(payload) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let expired = claims
+        .get("exp")
+        .and_then(|exp| exp.as_i64())
+        .is_none_or(|exp| exp <= now);
+    if expired {
+        return false;
+    }
+    claims
+        .get("role")
+        .and_then(|role| role.as_str())
+        .is_some_and(|role| role == "admin")
+        || claims
+            .get("sub")
+            .and_then(|sub| sub.as_str())
+            .is_some_and(|sub| sub == "admin")
+}
 
     let mut current_entries = initial_entries;
     let mut total_replayed = 0;
@@ -186,135 +211,168 @@ pub async fn replay_forensics(
                 let old_val = current_entries.get(&key).cloned();
                 let new_val = Some(ev.data.to_string().into_bytes());
 
-                changes.push(StateChange {
-                    key: key.clone(),
-                    old_value: old_val,
-                    new_value: new_val.clone(),
-                });
-
-                if let Some(v) = new_val {
-                    current_entries.insert(key, v);
-                }
-            }
-        }
-
-        let commitment = hasher.hash_state(&current_entries);
-        let _ = reconstructor.apply_ledger(seq, changes, commitment);
+fn constant_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
     }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
 
-    let reconstructed = reconstructor
-        .reconstitute(query.to_ledger)
-        .unwrap_or(ReconstitutedState {
-            ledger: query.to_ledger,
-            entries: current_entries.clone(),
-            state_hash: hasher.hash_state(&current_entries),
-        });
-
-    // 6. Diff Reconstructed State Against Live State
-    let mut discrepancies = Vec::new();
-    let mut live_entries = StateEntries::new();
-
-    // Form live entries from current snapshot for this contract
-    if let Some(asset) = snapshot.assets.iter().find(|a| a.token_contract == query.contract_id) {
-        live_entries.insert(b"valuation".to_vec(), asset.valuation_cents.as_bytes().to_vec());
-        live_entries.insert(b"total_supply".to_vec(), asset.total_supply.as_bytes().to_vec());
-        live_entries.insert(b"active".to_vec(), if asset.active { b"1".to_vec() } else { b"0".to_vec() });
-    }
-
-    let live_hash = hasher.hash_state(&live_entries);
-    let state_matches = reconstructed.state_hash == live_hash;
-
-    // Diff entries
-    for (k, recon_v) in &reconstructed.entries {
-        match live_entries.get(k) {
-            Some(live_v) => {
-                if recon_v != live_v {
-                    discrepancies.push(StateDiscrepancy {
-                        key_hex: hex::encode(k),
-                        expected_value_hex: Some(hex::encode(recon_v)),
-                        actual_value_hex: Some(hex::encode(live_v)),
-                        discrepancy_type: "value_mismatch".into(),
-                        affected_ledger: query.to_ledger,
-                    });
-                }
-            }
-            None => {
-                discrepancies.push(StateDiscrepancy {
-                    key_hex: hex::encode(k),
-                    expected_value_hex: Some(hex::encode(recon_v)),
-                    actual_value_hex: None,
-                    discrepancy_type: "missing_in_live_state".into(),
-                    affected_ledger: query.to_ledger,
-                });
-            }
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
         }
     }
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        accumulator = (accumulator << 6) | value(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((accumulator >> bits) as u8);
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    Some(output)
+}
 
-    for (k, live_v) in &live_entries {
-        if !reconstructed.entries.contains_key(k) {
-            discrepancies.push(StateDiscrepancy {
-                key_hex: hex::encode(k),
-                expected_value_hex: None,
-                actual_value_hex: Some(hex::encode(live_v)),
-                discrepancy_type: "missing_in_reconstructed_state".into(),
-                affected_ledger: query.to_ledger,
+fn entries_for(holders: &[crate::models::Holder]) -> StateEntries {
+    holders
+        .iter()
+        .map(|holder| {
+            (
+                holder.address.as_bytes().to_vec(),
+                holder.balance.as_bytes().to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn diff_entries(before: &StateEntries, after: &StateEntries) -> Vec<StateChange> {
+    let mut changes = Vec::new();
+    for (key, new_value) in after {
+        let old_value = before.get(key).cloned();
+        if old_value.as_ref() != Some(new_value) {
+            changes.push(StateChange {
+                key: key.clone(),
+                old_value,
+                new_value: Some(new_value.clone()),
             });
         }
     }
+    for (key, old_value) in before {
+        if !after.contains_key(key) {
+            changes.push(StateChange {
+                key: key.clone(),
+                old_value: Some(old_value.clone()),
+                new_value: None,
+            });
+        }
+    }
+    changes
+}
 
-    let match_count = reconstructed.entries.len().saturating_sub(discrepancies.len());
-    let mismatch_count = discrepancies.len();
+/// `POST /v1/admin/forensics/replay?asset_id=&from_ledger=&to_ledger=`
+pub async fn replay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ReplayQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_admin(&headers)?;
+    let client = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .unwrap_or("anonymous")
+        .to_string();
+    state.replay_limiter.check(&client).await?;
 
-    // 7. Platform Key Signature
-    let report_id = format!("rep-{}-{}", query.contract_id, query.to_ledger);
-    let now_iso = chrono::Utc::now().to_rfc3339();
+    if query.to_ledger < query.from_ledger
+        || query.to_ledger - query.from_ledger > MAX_REPLAY_WINDOW
+    {
+        return Err(ApiError::BadRequest(format!(
+            "ledger window must be ordered and at most {MAX_REPLAY_WINDOW} ledgers"
+        )));
+    }
+    let snapshot = state.snapshot();
+    let asset = snapshot
+        .asset(query.asset_id)
+        .ok_or_else(|| ApiError::NotFound(format!("no asset with id {}", query.asset_id)))?;
 
-    // Deterministic signature payload
-    let sign_payload = format!(
-        "{}:{}:{}:{}:{}",
-        report_id, query.contract_id, query.from_ledger, query.to_ledger, mismatch_count
-    );
-    let mut sig_hasher = Sha256::new();
-    sig_hasher.update(sign_payload.as_bytes());
-    let sig_bytes: [u8; 32] = sig_hasher.finalize().into();
-    let platform_signature = hex::encode(sig_bytes);
+    let hasher = CanonicalSha256Hasher;
+    let mut reconstructor = StateReconstructor::with_canonical_sha256(
+        query.from_ledger,
+        StateEntries::new(),
+        hasher.hash_state(&StateEntries::new()),
+    )
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
-    // 8. IPFS Storage Pinning (skipped in dry_run mode)
-    let ipfs_cid = if query.dry_run {
-        None
-    } else {
-        // Form pseudo IPFS CID or pin to configured Pinata provider
-        let mut cid_hasher = Sha256::new();
-        cid_hasher.update(report_id.as_bytes());
-        cid_hasher.update(platform_signature.as_bytes());
-        let cid_digest = cid_hasher.finalize();
-        Some(format!("bafybei{}", hex::encode(&cid_digest[..16])))
-    };
+    let mut previous = StateEntries::new();
+    for ledger in (query.from_ledger + 1)..=query.to_ledger {
+        let (holders, _) = super::time_travel::holders_snapshot(
+            &state,
+            &asset.token_contract,
+            &asset.total_supply,
+            &snapshot.events,
+            ledger,
+        );
+        let entries = entries_for(&holders);
+        let commitment = hasher.hash_state(&entries);
+        let changes = diff_entries(&previous, &entries);
+        reconstructor
+            .apply_ledger(ledger, changes, commitment)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        previous = entries;
+    }
 
-    let report = ForensicsReport {
-        report_id,
-        contract_id: query.contract_id,
-        from_ledger: query.from_ledger,
-        to_ledger: query.to_ledger,
-        total_events_replayed: total_replayed,
-        total_ledgers_scanned: query.to_ledger.saturating_sub(query.from_ledger),
-        dry_run: query.dry_run,
-        discrepancies,
-        match_count,
-        mismatch_count,
-        state_hash_reconstructed: hex::encode(reconstructed.state_hash),
-        state_hash_live: hex::encode(live_hash),
-        state_matches,
-        generated_at_utc: now_iso,
-        platform_signature: Some(platform_signature),
-        ipfs_cid,
-    };
+    let before = super::time_travel::holders_snapshot(
+        &state,
+        &asset.token_contract,
+        &asset.total_supply,
+        &snapshot.events,
+        query.from_ledger,
+    )
+    .0;
+    let before_entries = entries_for(&before);
+    let reconstructed = reconstructor
+        .reconstitute(query.to_ledger)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    let changes: Vec<StateChangeRecord> = diff_entries(&before_entries, &reconstructed.entries)
+        .into_iter()
+        .map(|change| StateChangeRecord {
+            key: hex::encode(change.key),
+            old_value: change
+                .old_value
+                .map(|value| String::from_utf8_lossy(&value).into_owned()),
+            new_value: change
+                .new_value
+                .map(|value| String::from_utf8_lossy(&value).into_owned()),
+        })
+        .collect();
 
-    // Record rate limit timestamp only on successful non-dry-run or audit execution
-    LAST_FORENSICS_RUN.store(now, Ordering::SeqCst);
-    info!(report_id = %report.report_id, mismatches = mismatch_count, "completed forensics replay");
-
-    Ok(Json(report).into_response())
+    Ok(Json(json!({
+        "asset_id": query.asset_id,
+        "from_ledger": query.from_ledger,
+        "to_ledger": query.to_ledger,
+        "base_state_hash": hex::encode(hasher.hash_state(&before_entries)),
+        "reconstructed_state_hash": hex::encode(reconstructed.state_hash),
+        "change_count": changes.len(),
+        "changes": changes,
+    })))
 }
 
 #[cfg(test)]
@@ -322,90 +380,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_discrepancy_detection_logic() {
-        let mut recon = StateEntries::new();
-        recon.insert(b"key1".to_vec(), b"val1".to_vec());
-        recon.insert(b"key2".to_vec(), b"val2_old".to_vec());
+    fn jwt_requires_valid_signature_and_admin_claim() {
+        let secret = b"unit-test-secret";
+        let header = b64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = b64url_encode(br#"{"sub":"admin","exp":9999999999}"#);
+        let signing_input = format!("{header}.{payload}");
+        let signature = b64url_encode(&hmac_sha256(secret, signing_input.as_bytes()));
+        let token = format!("{signing_input}.{signature}");
+        assert!(verify_hs256_jwt(&token, secret));
+        assert!(!verify_hs256_jwt(&token, b"wrong-secret"));
 
-        let mut live = StateEntries::new();
-        live.insert(b"key1".to_vec(), b"val1".to_vec());
-        live.insert(b"key2".to_vec(), b"val2_new".to_vec());
-        live.insert(b"key3".to_vec(), b"val3".to_vec());
-
-        let mut diffs = Vec::new();
-        for (k, recon_v) in &recon {
-            match live.get(k) {
-                Some(live_v) if recon_v != live_v => {
-                    diffs.push(StateDiscrepancy {
-                        key_hex: hex::encode(k),
-                        expected_value_hex: Some(hex::encode(recon_v)),
-                        actual_value_hex: Some(hex::encode(live_v)),
-                        discrepancy_type: "value_mismatch".into(),
-                        affected_ledger: 100,
-                    });
-                }
-                None => {
-                    diffs.push(StateDiscrepancy {
-                        key_hex: hex::encode(k),
-                        expected_value_hex: Some(hex::encode(recon_v)),
-                        actual_value_hex: None,
-                        discrepancy_type: "missing_in_live_state".into(),
-                        affected_ledger: 100,
-                    });
-                }
-                _ => {}
-            }
-        }
-        for (k, live_v) in &live {
-            if !recon.contains_key(k) {
-                diffs.push(StateDiscrepancy {
-                    key_hex: hex::encode(k),
-                    expected_value_hex: None,
-                    actual_value_hex: Some(hex::encode(live_v)),
-                    discrepancy_type: "missing_in_reconstructed_state".into(),
-                    affected_ledger: 100,
-                });
-            }
-        }
-
-        assert_eq!(diffs.len(), 2);
-        assert_eq!(diffs[0].discrepancy_type, "value_mismatch");
-        assert_eq!(diffs[1].discrepancy_type, "missing_in_reconstructed_state");
+        // A correctly signed token whose role is not admin must be rejected.
+        let viewer_payload = b64url_encode(br#"{"sub":"viewer","exp":9999999999}"#);
+        let viewer_input = format!("{header}.{viewer_payload}");
+        let viewer_signature = b64url_encode(&hmac_sha256(secret, viewer_input.as_bytes()));
+        assert!(!verify_hs256_jwt(
+            &format!("{viewer_input}.{viewer_signature}"),
+            secret
+        ));
     }
 
     #[test]
-    fn test_10k_ledger_reconstruction_stress() {
-        // Replay 10,000 ledgers through StateReconstructor
-        let hasher = Arc::new(CanonicalSha256Hasher);
-        let mut initial = StateEntries::new();
-        initial.insert(b"counter".to_vec(), 0u64.to_be_bytes().to_vec());
-        let initial_hash = hasher.hash_state(&initial);
-
-        let mut reconstructor = StateReconstructor::new(1, initial.clone(), initial_hash, hasher.clone())
-            .expect("reconstructor initialized");
-
-        let mut current = initial;
-        for ledger in 2..=10_000 {
-            let key = b"counter".to_vec();
-            let old_val = current.get(&key).cloned();
-            let new_val = (ledger as u64).to_be_bytes().to_vec();
-            current.insert(key.clone(), new_val.clone());
-
-            let changes = vec![StateChange {
-                key,
-                old_value: old_val,
-                new_value: Some(new_val),
-            }];
-
-            let hash = hasher.hash_state(&current);
-            reconstructor.apply_ledger(ledger, changes, hash).expect("apply ledger");
-        }
-
-        assert_eq!(reconstructor.latest_ledger(), 10_000);
-        let state_10k = reconstructor.reconstitute(10_000).expect("reconstitute 10k");
+    fn base64url_round_trips() {
+        let bytes = b"hello world";
         assert_eq!(
-            state_10k.entries.get(b"counter".as_slice()).unwrap(),
-            &10_000u64.to_be_bytes().to_vec()
+            base64url_decode(&b64url_encode(bytes)).as_deref(),
+            Some(bytes.as_slice())
         );
+    }
+
+    fn b64url_encode(input: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut output = String::new();
+        for chunk in input.chunks(3) {
+            let mut block = [0u8; 3];
+            block[..chunk.len()].copy_from_slice(chunk);
+            output.push(ALPHABET[(block[0] >> 2) as usize] as char);
+            output.push(ALPHABET[(((block[0] & 0x03) << 4) | (block[1] >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                output
+                    .push(ALPHABET[(((block[1] & 0x0f) << 2) | (block[2] >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                output.push(ALPHABET[(block[2] & 0x3f) as usize] as char);
+            }
+        }
+        output
     }
 }

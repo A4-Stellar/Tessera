@@ -62,9 +62,38 @@ pub async fn publish_purge(client: &redis::Client, asset_id: &str) -> Result<(),
     Ok(())
 }
 
+/// Something that can apply a `purge:<asset_id>` message from Pub/Sub.
+///
+/// Both the legacy [`LocalCache`] and the full [`crate::cache::ResponseCache`]
+/// implement it, so the same subscriber task works for either.
+pub trait PurgeHandler: Send + Sync + 'static {
+    fn handle_message(&self, message: &str);
+}
+
+impl PurgeHandler for LocalCache {
+    fn handle_message(&self, message: &str) {
+        LocalCache::handle_message(self, message);
+    }
+}
+
+impl<T: PurgeHandler + ?Sized> PurgeHandler for Arc<T> {
+    fn handle_message(&self, message: &str) {
+        (**self).handle_message(message);
+    }
+}
+
+impl PurgeHandler for crate::cache::ResponseCache {
+    fn handle_message(&self, message: &str) {
+        crate::cache::ResponseCache::handle_purge(self, message);
+    }
+}
+
 /// Subscribe to [`CHANNEL`] and purge `cache` for every message, until the
 /// connection drops.
-pub async fn run_invalidator(client: redis::Client, cache: LocalCache) -> Result<(), String> {
+pub async fn run_invalidator<H: PurgeHandler>(
+    client: redis::Client,
+    cache: H,
+) -> Result<(), String> {
     let mut pubsub = client.get_async_pubsub().await.map_err(|e| e.to_string())?;
     pubsub.subscribe(CHANNEL).await.map_err(|e| e.to_string())?;
     let mut messages = pubsub.on_message();

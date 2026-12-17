@@ -4,8 +4,21 @@
 //! the asset's token contract up to and including the requested ledger.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use crate::indexer::{parse_i128, ratio_percent};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::ApiError;
+use crate::indexer::{
+    archive, parse_i128, ratio_percent,
+    state_reconstitution::{CanonicalSha256Hasher, StateCommitmentHasher, StateEntries},
+    AppState,
+};
 use crate::models::{Event, Holder};
 
 /// Holders (balance > 0, sorted by balance descending) as of `at_ledger`.
@@ -49,6 +62,135 @@ pub fn holders_at(
         .collect();
     holders.sort_by_key(|h| std::cmp::Reverse(parse_i128(&h.balance)));
     holders
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimeTravelQuery {
+    /// Ledger sequence to reconstruct. Defaults to the last indexed ledger.
+    #[serde(default)]
+    pub at_ledger: Option<u32>,
+}
+
+/// Where a historical holder snapshot came from, exposed to callers so they
+/// can tell an exact snapshot from an event replay or archived Parquet file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSource {
+    RocksDb,
+    Parquet,
+    Events,
+}
+
+impl SnapshotSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RocksDb => "rocksdb",
+            Self::Parquet => "parquet",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// Resolve holders at `ledger` from the hot RocksDB index, falling back to
+/// archived Parquet files beyond the retention horizon, then to in-memory
+/// event replay. Never fails: an unavailable cold tier degrades gracefully.
+pub fn holders_snapshot(
+    state: &AppState,
+    token_contract: &str,
+    total_supply: &str,
+    events: &[Event],
+    ledger: u32,
+) -> (Vec<Holder>, SnapshotSource) {
+    if let Some(store) = &state.ledger_store {
+        if let Ok(Some(holders)) = store.get_holder_snapshot(token_contract, ledger) {
+            return (holders, SnapshotSource::RocksDb);
+        }
+        if let Ok(Some((found, holders))) = store.latest_holder_snapshot(token_contract) {
+            if found <= ledger {
+                return (holders, SnapshotSource::RocksDb);
+            }
+        }
+    }
+    let directory = std::env::var("RWA_ARCHIVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data/archive"));
+    if let Some((_, holders)) =
+        archive::latest_archived_snapshot(&directory, token_contract, ledger)
+    {
+        return (holders, SnapshotSource::Parquet);
+    }
+    (
+        holders_at(events, token_contract, total_supply, ledger),
+        SnapshotSource::Events,
+    )
+}
+
+/// `GET /v1/assets/:id/holders?at_ledger=N` — historical holder balances with
+/// storage-tier provenance.
+pub async fn holders_at_ledger(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    Query(query): Query<TimeTravelQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let snap = state.snapshot();
+    let asset = snap
+        .asset(id)
+        .ok_or_else(|| ApiError::NotFound(format!("no asset with id {id}")))?;
+    let ledger = query
+        .at_ledger
+        .unwrap_or_else(|| state.last_indexed_ledger());
+    let (holders, source) = holders_snapshot(
+        &state,
+        &asset.token_contract,
+        &asset.total_supply,
+        &snap.events,
+        ledger,
+    );
+    Ok(Json(json!({
+        "asset_id": id,
+        "ledger": ledger,
+        "source": source.as_str(),
+        "holders": holders,
+    })))
+}
+
+/// `GET /v1/assets/:id/state?at_ledger=N` — the reconstructed holder state and
+/// its canonical commitment for the requested ledger.
+pub async fn state_at_ledger(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    Query(query): Query<TimeTravelQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let snap = state.snapshot();
+    let asset = snap
+        .asset(id)
+        .ok_or_else(|| ApiError::NotFound(format!("no asset with id {id}")))?;
+    let ledger = query
+        .at_ledger
+        .unwrap_or_else(|| state.last_indexed_ledger());
+    let (holders, source) = holders_snapshot(
+        &state,
+        &asset.token_contract,
+        &asset.total_supply,
+        &snap.events,
+        ledger,
+    );
+    let mut entries: StateEntries = BTreeMap::new();
+    for holder in &holders {
+        entries.insert(
+            holder.address.as_bytes().to_vec(),
+            holder.balance.as_bytes().to_vec(),
+        );
+    }
+    let commitment = CanonicalSha256Hasher.hash_state(&entries);
+    Ok(Json(json!({
+        "asset_id": id,
+        "ledger": ledger,
+        "source": source.as_str(),
+        "token_contract": asset.token_contract,
+        "total_supply": asset.total_supply,
+        "holders": holders,
+        "state_hash": hex::encode(commitment),
+    })))
 }
 
 #[cfg(test)]

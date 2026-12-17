@@ -186,7 +186,11 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
 
     let query = match state
         .privacy
-        .begin(PrivateEndpoint::Holders, api_key(headers), PRIVATE_AGGREGATES)
+        .begin(
+            PrivateEndpoint::Holders,
+            api_key(headers),
+            PRIVATE_AGGREGATES,
+        )
         .await
     {
         Ok(query) => query,
@@ -207,7 +211,9 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
         holder_count: query.release_count(Aggregate::HolderCount, holder_count, &mut rng),
         transfer_volume_24h: format!(
             "{:.0}",
-            query.release(Aggregate::TransferVolume, volume, &mut rng).round()
+            query
+                .release(Aggregate::TransferVolume, volume, &mut rng)
+                .round()
         ),
         noisy: true,
     };

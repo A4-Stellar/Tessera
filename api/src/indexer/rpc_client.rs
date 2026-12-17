@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 use reqwest::header::RETRY_AFTER;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use stellar_xdr::curr as xdr;
 use stellar_xdr::curr::{Limits, ReadXdr};
 
@@ -40,11 +40,76 @@ struct SimulateResult {
     latest_ledger: u32,
     #[serde(default)]
     events: Vec<String>,
+    #[serde(default)]
+    cost: SimulationCost,
+    #[serde(rename = "minResourceFee", default)]
+    min_resource_fee: serde_json::Value,
 }
 
 #[derive(Deserialize)]
 struct SimResultEntry {
     xdr: String,
+}
+
+/// Resource footprint reported by `simulateTransaction`. Soroban RPC encodes
+/// `u64` values as decimal strings, so we keep the raw JSON values and parse
+/// them into `u64` on access rather than requiring a rigid number type.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SimulationFootprint {
+    #[serde(default, rename = "readBytes")]
+    read_bytes: serde_json::Value,
+    #[serde(default, rename = "writeBytes")]
+    write_bytes: serde_json::Value,
+}
+
+impl SimulationFootprint {
+    pub fn read_bytes(&self) -> u64 {
+        flexible_u64(&self.read_bytes)
+    }
+    pub fn write_bytes(&self) -> u64 {
+        flexible_u64(&self.write_bytes)
+    }
+}
+
+/// CPU/memory cost reported by `simulateTransaction`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SimulationCost {
+    #[serde(default, rename = "cpuInsns")]
+    cpu_insns: serde_json::Value,
+    #[serde(default, rename = "memBytes")]
+    mem_bytes: serde_json::Value,
+    #[serde(default)]
+    footprint: SimulationFootprint,
+}
+
+impl SimulationCost {
+    pub fn cpu_instructions(&self) -> u64 {
+        flexible_u64(&self.cpu_insns)
+    }
+    pub fn memory_bytes(&self) -> u64 {
+        flexible_u64(&self.mem_bytes)
+    }
+    pub fn footprint(&self) -> &SimulationFootprint {
+        &self.footprint
+    }
+}
+
+fn flexible_u64(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or_default(),
+        serde_json::Value::String(s) => s.parse::<u64>().unwrap_or_default(),
+        _ => 0,
+    }
+}
+
+/// Full simulation result returned for a client-supplied envelope.
+#[derive(Debug, Clone)]
+pub(crate) struct SimulateOutcome {
+    pub value: serde_json::Value,
+    pub latest_ledger: u32,
+    pub diagnostics: Vec<crate::models::DiagnosticEventRecord>,
+    pub cost: SimulationCost,
+    pub min_resource_fee: u64,
 }
 
 #[derive(Debug)]
@@ -159,7 +224,9 @@ impl RpcClient {
             let (selected, wait) = {
                 let mut endpoints = self.endpoints.lock().unwrap();
                 if endpoints.is_empty() {
-                    return Err(IndexError::Rpc("no Soroban RPC endpoints configured".into()));
+                    return Err(IndexError::Rpc(
+                        "no Soroban RPC endpoints configured".into(),
+                    ));
                 }
                 let now = Instant::now();
                 let highest_ledger = endpoints
@@ -223,7 +290,8 @@ impl RpcClient {
             if let Some(index) = selected {
                 return Ok(index);
             }
-            tokio::time::sleep(wait.expect("selection either returns an endpoint or a delay")).await;
+            tokio::time::sleep(wait.expect("selection either returns an endpoint or a delay"))
+                .await;
         }
     }
 
@@ -360,7 +428,9 @@ impl RpcClient {
                 .get("result")
                 .ok_or_else(|| IndexError::Rpc("getHealth returned no result".into()))?;
             if health.get("status").and_then(serde_json::Value::as_str) != Some("healthy") {
-                return Err(IndexError::Rpc("Soroban RPC health status is not healthy".into()));
+                return Err(IndexError::Rpc(
+                    "Soroban RPC health status is not healthy".into(),
+                ));
             }
             health
                 .get("latestLedger")
@@ -541,6 +611,59 @@ impl RpcClient {
         args: Vec<xdr::ScVal>,
     ) -> Result<ReadOutcome, IndexError> {
         let envelope_b64 = build_invoke_envelope(&self.source, contract, method, args)?;
+        let outcome = self.simulate_once(url, &envelope_b64).await?;
+        Ok(ReadOutcome {
+            value: outcome.value,
+            latest_ledger: outcome.latest_ledger,
+            diagnostics: outcome.diagnostics,
+        })
+    }
+
+    /// Simulate a caller-supplied unsigned XDR envelope. Unlike [`Self::read`],
+    /// this preserves the cost/footprint/resource-fee fields so pre-flight
+    /// endpoints can report exact resource usage.
+    pub async fn simulate_envelope(
+        &self,
+        envelope_b64: &str,
+    ) -> Result<SimulateOutcome, IndexError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let idx = self.select_endpoint().await?;
+            let url = {
+                let endpoints = self.endpoints.lock().unwrap();
+                endpoints[idx].url.clone()
+            };
+            let started = Instant::now();
+            match self.simulate_once(&url, envelope_b64).await {
+                Ok(outcome) => {
+                    self.record_success(idx, started.elapsed(), outcome.latest_ledger);
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    metrics::counter!(
+                        "rwa_rpc_failures_total",
+                        "classification" => classify_rpc_error(&error),
+                    )
+                    .increment(1);
+                    if error.is_transient() {
+                        self.record_failure(idx);
+                    }
+                    if attempt < MAX_READ_ATTEMPTS && error.is_transient() {
+                        tokio::time::sleep(retry_delay(attempt)).await;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn simulate_once(
+        &self,
+        url: &str,
+        envelope_b64: &str,
+    ) -> Result<SimulateOutcome, IndexError> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -592,10 +715,12 @@ impl RpcClient {
             .first()
             .ok_or_else(|| IndexError::Rpc("no simulation result".into()))?;
         let scval = xdr::ScVal::from_xdr_base64(&entry.xdr, Limits::none())?;
-        Ok(ReadOutcome {
+        Ok(SimulateOutcome {
             value: scval_to_json(&scval)?,
             latest_ledger: result.latest_ledger,
             diagnostics: diagnostics::parse_diagnostic_events(&result.events),
+            cost: result.cost,
+            min_resource_fee: flexible_u64(&result.min_resource_fee),
         })
     }
 }
