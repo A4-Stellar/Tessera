@@ -41,6 +41,8 @@ pub mod shadow;
 pub mod state_reconstitution;
 pub mod stream_processor;
 pub mod xdr_parser;
+pub mod rpc_quorum;
+pub mod tx_motifs;
 pub mod flink_pipeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
