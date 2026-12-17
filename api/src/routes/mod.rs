@@ -24,6 +24,8 @@ pub mod sandbox;
 )]
 pub mod search;
 pub mod security;
+pub mod privacy;
+pub mod subscription_token;
 pub mod sep24;
 pub mod sep30;
 #[expect(
@@ -287,6 +289,16 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(sep24::submit_kyc),
         )
         .route("/v1/admin/dlq/retry", axum::routing::post(dlq::retry))
+        // Issue #47: GDPR cryptographic erasure.
+        .route(
+            "/v1/admin/privacy/erase/:subject_id",
+            axum::routing::post(privacy::erase),
+        )
+        // Issue #45: subscription bearer tokens.
+        .route(
+            "/v1/admin/subscriptions/token",
+            axum::routing::post(subscription_token::issue),
+        )
         // Issue #46: admin labels on anomaly alerts.
         .route(
             "/v1/admin/security/anomalies/:id/feedback",

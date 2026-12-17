@@ -190,6 +190,8 @@ pub struct AnomalyDetector {
     cfg: DetectorConfig,
     inner: Mutex<Inner>,
     tx: broadcast::Sender<AnomalyAlert>,
+    /// Transfer amounts over time, for PSI drift monitoring (issue #46).
+    drift: Mutex<crate::services::drift::DriftMonitor>,
 }
 
 impl Default for AnomalyDetector {
@@ -212,6 +214,7 @@ impl AnomalyDetector {
             cfg,
             inner: Mutex::new(Inner::default()),
             tx,
+            drift: Mutex::new(crate::services::drift::DriftMonitor::default()),
         }
     }
 
@@ -228,8 +231,16 @@ impl AnomalyDetector {
         self.tx.subscribe()
     }
 
+    /// Re-evaluates feature drift (PSI, 7-day vs 30-day) at `now`. Publishes the gauge and returns the report.
+    pub fn evaluate_drift(&self, now: u64) -> Option<crate::services::drift::DriftReport> {
+        self.drift.lock().unwrap_or_else(|e| e.into_inner()).evaluate(now)
+    }
+
     /// Record an observation and return any alerts it triggered.
     pub fn observe(&self, obs: &Observation) -> Vec<AnomalyAlert> {
+        if let ObservationKind::Transfer { amount } = obs.kind {
+            self.drift.lock().unwrap_or_else(|e| e.into_inner()).record(obs.timestamp, amount);
+        }
         let cfg = &self.cfg;
         let window = cfg.window_buckets.max(2) as u64;
         let bucket_idx = obs.timestamp / cfg.bucket_secs.max(1);

@@ -77,6 +77,12 @@ impl SubjectKeyStore for InMemoryKeyStore {
     }
 }
 
+/// Process-wide key store used by the erasure endpoint and by sealing call sites.
+pub fn global_store() -> &'static InMemoryKeyStore {
+    static STORE: std::sync::OnceLock<InMemoryKeyStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(InMemoryKeyStore::default)
+}
+
 /// A sealed personal-data field, as stored in the audit entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedField {

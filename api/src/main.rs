@@ -286,6 +286,11 @@ async fn main() {
     let indexer_shutdown = shutdown_rx.clone();
     tokio::spawn(async move { indexer.run(indexer_shutdown).await });
 
+    // Archive writer (issue #48): moves cold events to ARCHIVE_DIR hourly when configured.
+    let archive_state = state.clone();
+    let archive_shutdown = shutdown_rx.clone();
+    tokio::spawn(services::archive_job::run(archive_state, archive_shutdown));
+
     // Shadow indexer: independent RPC node + independent snapshot, diffed
     // against the primary snapshot every 60 seconds. Divergences are dumped
     // into a separate RocksDB column family for forensics. A failure to open

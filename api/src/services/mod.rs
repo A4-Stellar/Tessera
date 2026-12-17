@@ -2,6 +2,7 @@
 
 pub mod anomaly_detector;
 pub mod anomaly_feedback;
+pub mod archive_job;
 pub mod drift;
 pub mod bridge_monitor;
 pub mod cdn_invalidator;
