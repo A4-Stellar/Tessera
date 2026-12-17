@@ -1,0 +1,39 @@
+name: Commit Lint
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  commitlint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install commitlint
+        run: npm install --no-save --prefix /tmp/commitlint @commitlint/cli@19 @commitlint/config-conventional@19
+
+      - name: Lint PR commits and title
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          cat > /tmp/commitlint/commitlint.config.js <<'CONF'
+          module.exports = {
+            extends: ['@commitlint/config-conventional'],
+            rules: {
+              'scope-enum': [2, 'always', ['api', 'contracts', 'docs', 'sdk', 'cli', 'ci', 'deps', 'release']],
+              'scope-empty': [1, 'never'],
+            },
+          };
+          CONF
+          cd /tmp/commitlint
+          echo "$PR_TITLE" | npx commitlint --config commitlint.config.js
+          npx commitlint --config commitlint.config.js --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
