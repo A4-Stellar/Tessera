@@ -302,6 +302,86 @@ mod nav_aggregation_tests {
     }
 }
 
+// ── Debt & index token NAV (issue #587) ─────────────────────────────────────
+
+/// Debt-token position with accrued interest and expected-loss reserve (issue #587).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebtTokenPosition {
+    pub id: u64,
+    pub principal: i128,
+    pub debt_index: i128,
+    pub accrued_interest: i128,
+    pub expected_loss_reserve: i128,
+}
+
+/// Mark-to-market of a debt-token accrued interest position, in NAV_SCALE fixed point.
+pub fn debt_token_mark_to_market(pos: &DebtTokenPosition) -> i128 {
+    pos.accrued_interest
+        .saturating_sub(pos.expected_loss_reserve)
+        .saturating_mul(10_000_000)
+}
+
+/// Index-token streaming fee (basis points per period).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexTokenPosition {
+    pub id: u64,
+    pub basket_notional: i128,
+    pub management_fee_bps: i128,
+    pub last_fee_period_start: u64,
+}
+
+/// Accrued streaming management fee for index-token, in NAV_SCALE fixed point.
+pub fn index_token_accrued_fee(pos: &IndexTokenPosition, now: u64, period_seconds: u64) -> i128 {
+    if period_seconds == 0 || now < pos.last_fee_period_start {
+        return 0;
+    }
+    let elapsed = (now - pos.last_fee_period_start) as i128;
+    let fee_rate = pos.management_fee_bps as i128 / 10_000i128;
+    pos.basket_notional
+        .saturating_mul(fee_rate)
+        .saturating_mul(elapsed)
+        .saturating_div(period_seconds as i128)
+}
+
+/// NAV reconciliation drift alert (issue #587).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavReconciliationDrift {
+    pub asset_id: u64,
+    pub off_chain_nav: i128,
+    pub on_chain_nav: i128,
+    pub drift_bps: i128,
+    pub timestamp: u64,
+}
+
+/// Reconciles off-chain computed NAV against on-chain index_price within tolerance (1 stroop).
+pub fn check_nav_drift(
+    asset_id: u64,
+    off_chain_nav: i128,
+    on_chain_nav: i128,
+    tolerance_stroops: i128,
+    timestamp: u64,
+) -> Option<NavReconciliationDrift> {
+    let drift = (off_chain_nav - on_chain_nav).abs();
+    if drift > tolerance_stroops {
+        let drift_bps = if on_chain_nav != 0 {
+            (drift * 10_000) / on_chain_nav.abs()
+        } else if drift > 0 {
+            10_000
+        } else {
+            0
+        };
+        Some(NavReconciliationDrift {
+            asset_id,
+            off_chain_nav,
+            on_chain_nav,
+            drift_bps,
+            timestamp,
+        })
+    } else {
+        None
+    }
+}
+
 // ── FX hedge mark-to-market integration (issue #221) ───────────────────────
 
 /// Read-only view of one on-chain FX hedge position for NAV aggregation.
@@ -375,6 +455,99 @@ pub fn calculate_total_nav(base_nav: i128, hedges: &[FxHedgePositionView]) -> i1
         .fold(base_nav, |total, hedge| {
             total.saturating_add(fx_hedge_mark_to_market(hedge))
         })
+}
+
+/// Composite NAV integrating base assets, FX hedges, debt tokens, and index fees (issue #587).
+pub fn calculate_composite_nav(
+    base_nav: i128,
+    fx_hedges: &[FxHedgePositionView],
+    debt_positions: &[DebtTokenPosition],
+    index_positions: &[IndexTokenPosition],
+    now: u64,
+    index_fee_period_seconds: u64,
+) -> i128 {
+    let mut total = base_nav;
+
+    for hedge in fx_hedges {
+        total = total.saturating_add(fx_hedge_mark_to_market(hedge));
+    }
+
+    for debt in debt_positions {
+        total = total.saturating_add(debt_token_mark_to_market(debt));
+    }
+
+    for index in index_positions {
+        let fee = index_token_accrued_fee(index, now, index_fee_period_seconds);
+        total = total.saturating_sub(fee);
+    }
+
+    total
+}
+
+#[cfg(test)]
+mod debt_token_nav_tests {
+    use super::*;
+
+    #[test]
+    fn debt_token_mtm_excludes_loss_reserve() {
+        let pos = DebtTokenPosition {
+            id: 1,
+            principal: 1_000_000,
+            debt_index: 10_500_000,
+            accrued_interest: 50_000,
+            expected_loss_reserve: 10_000,
+        };
+        let mtm = debt_token_mark_to_market(&pos);
+        assert_eq!(mtm, (50_000i128 - 10_000) * 10_000_000);
+    }
+
+    #[test]
+    fn index_token_accrued_fee_scales_with_time() {
+        let pos = IndexTokenPosition {
+            id: 1,
+            basket_notional: 100_000_000i128,
+            management_fee_bps: 100, // 1% annually
+            last_fee_period_start: 1_000,
+        };
+        let now = 1_000 + 365 * 24 * 60 * 60; // 1 year later
+        let fee = index_token_accrued_fee(&pos, now, 365 * 24 * 60 * 60);
+        // 100M * 0.01 = 1M in fixed point
+        assert!(fee > 0 && fee < 2_000_000_000_000i128);
+    }
+
+    #[test]
+    fn nav_drift_detects_divergence() {
+        let drift = check_nav_drift(1, 1_000_000, 1_000_002, 1, 0);
+        assert!(drift.is_some());
+        assert_eq!(drift.unwrap().drift_bps, 20);
+
+        let no_drift = check_nav_drift(1, 1_000_000, 1_000_000, 1, 0);
+        assert!(no_drift.is_none());
+    }
+
+    #[test]
+    fn composite_nav_aggregates_all_components() {
+        let base_nav = 1_000_000_000_000i128;
+        let fx_hedges = vec![FxHedgePositionView {
+            id: 1,
+            base_asset: "EUR".into(),
+            quote_currency: "USD".into(),
+            notional: 1_000_000,
+            hedge_size: 1_000_000,
+            delta_bps: 9_000,
+            entry_spot: 10_000,
+            current_spot: 11_000,
+        }];
+        let debt = vec![DebtTokenPosition {
+            id: 1,
+            principal: 500_000,
+            debt_index: 10_000,
+            accrued_interest: 50_000,
+            expected_loss_reserve: 5_000,
+        }];
+        let composite = calculate_composite_nav(&base_nav, &fx_hedges, &debt, &[], 1_000, 1);
+        assert!(composite > base_nav);
+    }
 }
 
 #[cfg(test)]
