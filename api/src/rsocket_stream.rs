@@ -125,3 +125,82 @@ impl CreditWindow {
         self.credit
     }
 }
+
+/// Token bucket per tenant. A tenant's stream open or frame send is refused
+/// once its bucket is empty, so one tenant cannot starve the others.
+///
+/// Time is passed in as seconds so the limiter stays deterministic.
+#[derive(Debug)]
+pub struct TenantLimiter {
+    capacity: u64,
+    refill_per_sec: u64,
+    buckets: std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+}
+
+impl TenantLimiter {
+    /// `capacity` tokens per tenant, refilled at `refill_per_sec`.
+    pub fn new(capacity: u64, refill_per_sec: u64) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Takes one token for `tenant` at `now_secs`. Returns `false` when empty.
+    pub fn try_acquire(&self, tenant: &str, now_secs: u64) -> bool {
+        let mut buckets = match self.buckets.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = buckets
+            .entry(tenant.to_string())
+            .or_insert((self.capacity, now_secs));
+        let elapsed = now_secs.saturating_sub(entry.1);
+        let refilled = elapsed.saturating_mul(self.refill_per_sec);
+        entry.0 = entry.0.saturating_add(refilled).min(self.capacity);
+        entry.1 = now_secs;
+        if entry.0 == 0 {
+            return false;
+        }
+        entry.0 -= 1;
+        true
+    }
+}
+
+/// Masks personal data in a metadata or payload string before it leaves the
+/// server: Stellar account and contract strkeys become `[redacted-address]`,
+/// and anything containing `@` becomes `[redacted-email]`. Other text is kept.
+pub fn scrub_pii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut token = String::new();
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '@' || ch == '.' || ch == '_' || ch == '-' {
+            token.push(ch);
+        } else {
+            out.push_str(&redact_token(&token));
+            token.clear();
+            out.push(ch);
+        }
+    }
+    out.push_str(&redact_token(&token));
+    out
+}
+
+fn redact_token(token: &str) -> String {
+    if token.is_empty() {
+        return String::new();
+    }
+    if token.contains('@') {
+        return "[redacted-email]".to_string();
+    }
+    let is_strkey = token.len() == 56
+        && (token.starts_with('G') || token.starts_with('C'))
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b));
+    if is_strkey {
+        return "[redacted-address]".to_string();
+    }
+    token.to_string()
+}
