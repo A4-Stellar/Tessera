@@ -1,6 +1,7 @@
 //! Application services layered on top of the indexer.
 
 pub mod anomaly_detector;
+pub mod anomaly_feedback;
 pub mod drift;
 pub mod bridge_monitor;
 pub mod cdn_invalidator;

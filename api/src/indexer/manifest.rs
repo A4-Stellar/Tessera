@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 /// Ledgers per partition bucket. A bucket is the unit of pruning for `at_ledger` queries.
 pub const LEDGER_BUCKET_SIZE: u32 = 10_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestEntry {
     pub object_key: String,
     pub asset_id: String,
@@ -26,7 +26,7 @@ pub struct ManifestEntry {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     entries: Vec<ManifestEntry>,
 }
@@ -37,6 +37,8 @@ pub enum ManifestError {
     RangeOutsideBucket { object_key: String },
     /// An entry with the same object key is already committed.
     DuplicateObject { object_key: String },
+    /// A pruned partition is not present in the object store.
+    MissingObject { object_key: String },
     /// The object bytes do not match the recorded digest. The file must not be served.
     ChecksumMismatch { object_key: String },
 }
@@ -119,9 +121,72 @@ pub fn verify_object(entry: &ManifestEntry, stored_bytes: &[u8]) -> Result<(), M
     }
 }
 
+/// Source of archived object bytes (object storage in production, a map in tests).
+pub trait ArchiveReader {
+    fn read(&self, object_key: &str) -> Option<Vec<u8>>;
+}
+
+/// A partition whose bytes were read and checked against its manifest digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPartition {
+    pub object_key: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Prunes the manifest for the query, then reads only the surviving partitions and verifies each one. A
+/// partition that is missing or fails its digest is an error: it is never served silently.
+pub fn load_pruned(
+    manifest: &Manifest,
+    reader: &dyn ArchiveReader,
+    asset_id: Option<&str>,
+    at_ledger: Option<u32>,
+    event_type: Option<&str>,
+) -> Result<Vec<VerifiedPartition>, ManifestError> {
+    let mut out = Vec::new();
+    for entry in manifest.prune(asset_id, at_ledger, event_type) {
+        let bytes = reader
+            .read(&entry.object_key)
+            .ok_or_else(|| ManifestError::MissingObject { object_key: entry.object_key.clone() })?;
+        verify_object(entry, &bytes)?;
+        out.push(VerifiedPartition { object_key: entry.object_key.clone(), bytes });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    struct MapReader(BTreeMap<String, Vec<u8>>);
+    impl ArchiveReader for MapReader {
+        fn read(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    #[test]
+    fn load_pruned_reads_only_matching_partitions_and_verifies_them() {
+        let a = b"usd-bytes".to_vec();
+        let b = b"eur-bytes".to_vec();
+        let mut m = Manifest::default();
+        let ea = entry("usd", 10_000, 10_500, &["transfer"], &hex::encode(Sha256::digest(&a)));
+        let eb = entry("eur", 10_000, 10_500, &["transfer"], &hex::encode(Sha256::digest(&b)));
+        let key_a = ea.object_key.clone();
+        m.commit(ea).unwrap();
+        m.commit(eb).unwrap();
+        let reader = MapReader(BTreeMap::from([(key_a.clone(), a.clone()), (m.entries()[1].object_key.clone(), b)]));
+        let loaded = load_pruned(&m, &reader, Some("usd"), None, None).unwrap();
+        assert_eq!(loaded, vec![VerifiedPartition { object_key: key_a, bytes: a }]);
+    }
+
+    #[test]
+    fn load_pruned_refuses_a_missing_partition() {
+        let mut m = Manifest::default();
+        m.commit(entry("usd", 10_000, 10_500, &[], "aa")).unwrap();
+        let reader = MapReader(BTreeMap::new());
+        assert!(matches!(load_pruned(&m, &reader, None, None, None), Err(ManifestError::MissingObject { .. })));
+    }
 
     fn entry(asset: &str, min: u32, max: u32, events: &[&str], sha: &str) -> ManifestEntry {
         let bucket = ledger_bucket(min);

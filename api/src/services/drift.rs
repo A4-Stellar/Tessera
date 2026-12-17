@@ -58,6 +58,59 @@ pub fn top_attributions(contributions: &[(&str, f64)], count: usize) -> Vec<(Str
     ranked
 }
 
+use std::collections::VecDeque;
+
+/// Reference window (the rolling 30 days) and recent window (the rolling 7 days), in seconds.
+pub const DRIFT_REFERENCE_SECS: u64 = 30 * 86_400;
+pub const DRIFT_RECENT_SECS: u64 = 7 * 86_400;
+pub const DRIFT_BINS: usize = 10;
+
+/// Result of one drift evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriftReport {
+    pub psi: f64,
+    pub retrain: bool,
+}
+
+/// Rolling feature samples for drift monitoring. Samples older than the reference window are dropped.
+#[derive(Debug, Default)]
+pub struct DriftMonitor {
+    samples: VecDeque<(u64, f64)>,
+}
+
+impl DriftMonitor {
+    pub fn record(&mut self, timestamp: u64, value: f64) {
+        if value.is_finite() {
+            self.samples.push_back((timestamp, value));
+        }
+    }
+
+    /// Compares the recent window with the reference window ending at `now`. Publishes the PSI on the
+    /// `tessera_anomaly_model_drift` gauge. Returns `None` until both windows have data.
+    pub fn evaluate(&mut self, now: u64) -> Option<DriftReport> {
+        let reference_start = now.saturating_sub(DRIFT_REFERENCE_SECS);
+        while self.samples.front().is_some_and(|(ts, _)| *ts < reference_start) {
+            self.samples.pop_front();
+        }
+        let recent_start = now.saturating_sub(DRIFT_RECENT_SECS);
+        let reference: Vec<f64> = self.samples.iter().map(|(_, v)| *v).collect();
+        let recent: Vec<f64> = self.samples.iter().filter(|(ts, _)| *ts >= recent_start).map(|(_, v)| *v).collect();
+        if reference.len() < DRIFT_BINS || recent.is_empty() {
+            return None;
+        }
+        let lo = reference.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = reference.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let expected = equal_width_histogram(&reference, lo, hi, DRIFT_BINS);
+        let actual = equal_width_histogram(&recent, lo, hi, DRIFT_BINS);
+        let psi = population_stability_index(&expected, &actual)?;
+        metrics::gauge!("tessera_anomaly_model_drift").set(psi);
+        if needs_retraining(psi) {
+            tracing::warn!(psi, "feature drift above threshold: retraining requested");
+        }
+        Some(DriftReport { psi, retrain: needs_retraining(psi) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
