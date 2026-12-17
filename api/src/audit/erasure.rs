@@ -233,3 +233,61 @@ mod tests {
         assert_eq!(found, vec!["e2"]);
     }
 }
+
+/// A JSON payload with its personal fields sealed. Non-personal fields stay in clear so the entry remains
+/// queryable. Sealed fields are stored as `{ "ciphertext", "nonce", "commitment" }` hex records under their names.
+pub fn seal_fields(
+    store: &dyn SubjectKeyStore,
+    subject_id: &str,
+    payload: &serde_json::Value,
+    personal_fields: &[&str],
+) -> serde_json::Value {
+    let mut out = payload.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    for field in personal_fields {
+        if let Some(value) = map.get(*field).cloned() {
+            let plain = serde_json::to_vec(&value).unwrap_or_default();
+            let sealed = seal(store, subject_id, &plain);
+            map.insert(
+                (*field).to_string(),
+                serde_json::json!({
+                    "ciphertext": hex::encode(&sealed.ciphertext),
+                    "nonce": hex::encode(sealed.nonce),
+                    "commitment": hex::encode(sealed.commitment),
+                    "sealed": true,
+                }),
+            );
+        }
+    }
+    out
+}
+
+/// Reverses [`seal_fields`]. A field whose subject key is gone comes back as `null`, which is the erased state.
+pub fn open_fields(store: &dyn SubjectKeyStore, subject_id: &str, payload: &serde_json::Value) -> serde_json::Value {
+    let mut out = payload.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    for (_, value) in map.iter_mut() {
+        if value.get("sealed").and_then(|s| s.as_bool()) != Some(true) {
+            continue;
+        }
+        let decode = |key: &str| -> Option<Vec<u8>> { value.get(key)?.as_str().and_then(|s| hex::decode(s).ok()) };
+        let (Some(ct), Some(nonce), Some(commit)) = (decode("ciphertext"), decode("nonce"), decode("commitment")) else {
+            *value = serde_json::Value::Null;
+            continue;
+        };
+        let (Ok(nonce), Ok(commit)) = (<[u8; 12]>::try_from(nonce.as_slice()), <[u8; 32]>::try_from(commit.as_slice())) else {
+            *value = serde_json::Value::Null;
+            continue;
+        };
+        let sealed = SealedField { ciphertext: ct, nonce, commitment: commit };
+        *value = match open(store, subject_id, &sealed) {
+            Ok(plain) => serde_json::from_slice(&plain).unwrap_or(serde_json::Value::Null),
+            Err(_) => serde_json::Value::Null,
+        };
+    }
+    out
+}

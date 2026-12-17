@@ -17,9 +17,6 @@
     reason = "archive planning is staged until the object-storage worker is wired"
 )]
 pub mod archive;
-pub mod archive_store;
-pub mod manifest;
-pub mod partition_codec;
 pub mod cloudflare_invalidator;
 pub mod diagnostics;
 pub mod dlq;
@@ -976,6 +973,7 @@ impl Indexer {
             .collect();
         self.state.anomalies.observe_events(&fresh);
         self.state.velocity.observe(&fresh, chrono::Utc::now());
+        crate::graphql::subscriptions::publish_fresh_events(&fresh, &crate::graphql::subscriptions::global_bus());
         self.state
             .stream_processor
             .ingest_events(&events, &assets)

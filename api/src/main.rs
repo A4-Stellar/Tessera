@@ -287,7 +287,7 @@ async fn main() {
         if !nats_url.trim().is_empty() {
             let bus = graphql::subscriptions::global_bus();
             tokio::spawn(async move {
-                if let Err(error) = graphql::subscriptions::run_nats_bridge(&nats_url, bus).await {
+                if let Err(error) = graphql::subscriptions::start_nats(&nats_url, bus).await {
                     tracing::error!(error = ?error, "NATS bridge stopped");
                 }
             });

@@ -332,3 +332,60 @@ mod tests {
 pub fn hmac_verifier_from_env() -> Arc<dyn TokenVerifier> {
     Arc::new(HmacVerifier::new(std::env::var("GRAPHQL_SUBSCRIPTION_SECRET").unwrap_or_default().into_bytes()))
 }
+
+static NATS_PUBLISHER: std::sync::OnceLock<NatsPublisher> = std::sync::OnceLock::new();
+
+/// Starts NATS for this replica: a publisher for events this replica indexes, and a bridge that feeds every event
+/// received from NATS into the local bus. Runs until the bridge's connection closes.
+pub async fn start_nats(url: &str, bus: Arc<dyn EventBus>) -> Result<()> {
+    let publisher = NatsPublisher::connect(url).await?;
+    let _ = NATS_PUBLISHER.set(publisher);
+    run_nats_bridge(url, bus).await
+}
+
+/// Topic a contract event is published on, or `None` for events that subscriptions do not expose.
+pub fn topic_for_event_type(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "transfer" => Some(TOPIC_TRANSFERS),
+        "dividend" | "distribution" => Some(TOPIC_DIVIDENDS),
+        _ => None,
+    }
+}
+
+/// Publishes events the indexer has just committed. A tenant is the asset contract the event belongs to, so a token
+/// for a tenant sees the events of that contract. With NATS configured the event goes to the fan-out subject, and
+/// the bridge on every replica (including this one) delivers it to the local bus. Without NATS it goes straight to
+/// the local bus.
+pub fn publish_fresh_events(events: &[crate::models::Event], bus: &Arc<dyn EventBus>) {
+    for event in events {
+        let Some(topic) = topic_for_event_type(&event.event_type) else {
+            continue;
+        };
+        let envelope = Envelope {
+            topic: topic.to_string(),
+            tenant_id: event.contract.clone(),
+            payload: serde_json::json!({
+                "asset_id": event.contract,
+                "from": event.data.get("from"),
+                "to": event.data.get("to"),
+                "amount": event.data.get("amount"),
+                "amount_per_share": event.data.get("amount_per_share"),
+                "ledger": event.ledger,
+                "event_type": event.event_type,
+            }),
+        };
+        match NATS_PUBLISHER.get() {
+            Some(_) => {
+                let envelope = envelope.clone();
+                tokio::spawn(async move {
+                    if let Some(publisher) = NATS_PUBLISHER.get() {
+                        if let Err(e) = publisher.publish(&envelope).await {
+                            tracing::warn!(error = ?e, "NATS publish failed; event delivered locally only");
+                        }
+                    }
+                });
+            }
+            None => bus.publish(envelope),
+        }
+    }
+}
