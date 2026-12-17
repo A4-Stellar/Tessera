@@ -18,6 +18,15 @@ use crate::models::Stats;
 const PRIVATE_AGGREGATES: usize = 2;
 
 /// Platform-wide statistics: asset count, TVL, holders, distributions.
+#[utoipa::path(
+    get,
+    path = "/v1/stats",
+    tag = "Stats",
+    responses(
+        (status = 200, description = "Platform-wide statistics", body = Stats),
+        (status = 429, description = "Differential privacy budget exhausted")
+    )
+)]
 pub async fn get(
     State(state): State<AppState>,
     headers: HeaderMap,

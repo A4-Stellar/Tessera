@@ -26,8 +26,10 @@
 //! (issue #390): counterparties sign a `SettlementInstruction`, either may call
 //! `settle` on its settlement ledger for atomic delivery-versus-payment,
 //! `net_settle` clears many instructions through the minimum number of net
-//! transfers, and the settlement guarantee fund compensates a counterparty when
-//! a pre-flight check shows the other side cannot perform.
+//! transfers, `net_batch_settle` verifies off-chain positions before execution
+//! and can draw on participant margin for FTDs, and the settlement guarantee
+//! fund compensates a counterparty when a pre-flight check shows the other side
+//! cannot perform.
 #![no_std]
 
 mod batch_settler;
@@ -38,7 +40,7 @@ mod test;
 
 pub use batch_settler::{AssetPolicy, TradeLeg, MAX_LEGS};
 pub use instructions::{
-    InstructionStatus, SettlementInstruction, MAX_NET_INSTRUCTIONS,
+    InstructionStatus, NetDelta, SettlementInstruction, MAX_NET_DELTAS, MAX_NET_INSTRUCTIONS,
 };
 
 use soroban_sdk::{
@@ -93,6 +95,10 @@ pub enum Error {
     GuaranteeNotConfigured = 21,
     /// The guarantee fund cannot cover the failed leg in full.
     InsufficientGuarantee = 22,
+    /// Supplied off-chain net positions do not exactly match the obligations.
+    NetDeltaMismatch = 23,
+    /// An instruction id appears more than once in one netting batch.
+    DuplicateInstruction = 24,
 }
 
 #[derive(Clone)]
@@ -113,6 +119,8 @@ pub(crate) enum DataKey {
     GuaranteeCap(Address),
     /// Transfers executed by the most recent `net_settle` call.
     LastNetTransferCount,
+    /// Participant-owned collateral available to complete a net payable.
+    Margin(Address, Address),
 }
 
 #[contract]
@@ -267,6 +275,18 @@ impl SettlementContract {
         instructions::net_settle(&env, instruction_ids)
     }
 
+    /// Verify off-chain net positions against the referenced bilateral
+    /// instructions, then settle them. The delta list contains one nonzero
+    /// entry per nonzero account/token position. A debtor's token-specific
+    /// margin is used when their balance is short or compliance has been revoked.
+    pub fn net_batch_settle(
+        env: Env,
+        instruction_ids: Vec<u32>,
+        net_deltas: Vec<NetDelta>,
+    ) -> u32 {
+        instructions::net_batch_settle(&env, instruction_ids, net_deltas)
+    }
+
     pub fn last_net_transfer_count(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -307,6 +327,24 @@ impl SettlementContract {
         env.storage()
             .persistent()
             .get(&DataKey::GuaranteeCap(token))
+            .unwrap_or(0)
+    }
+
+    /// Deposit collateral that can only settle this participant's net payable
+    /// in the selected token.
+    pub fn deposit_margin(env: Env, participant: Address, token: Address, amount: i128) {
+        instructions::deposit_margin(&env, &participant, &token, amount);
+    }
+
+    /// Withdraw this participant's unused margin.
+    pub fn withdraw_margin(env: Env, participant: Address, token: Address, amount: i128) {
+        instructions::withdraw_margin(&env, &participant, &token, amount);
+    }
+
+    pub fn margin_balance(env: Env, participant: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Margin(participant, token))
             .unwrap_or(0)
     }
 

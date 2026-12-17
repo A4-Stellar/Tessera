@@ -45,6 +45,24 @@ pub enum ChannelMessage {
         #[serde(with = "serde_bytes")]
         channel_id: [u8; 32] 
     },
+    /// Submit a preimage to settle an HTLC. The receiver acknowledges only after durable storage.
+    AcceptHtlcPreimage {
+        #[serde(with = "serde_bytes")]
+        channel_id: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        payment_hash: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        preimage: [u8; 32],
+    },
+    HtlcPreimageAccepted {
+        #[serde(with = "serde_bytes")]
+        channel_id: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        payment_hash: [u8; 32],
+    },
+    /// Liveness messages are carried inside the encrypted Noise transport.
+    HeartbeatPing { nonce: u64 },
+    HeartbeatPong { nonce: u64 },
 }
 
 impl StateUpdate {

@@ -6,9 +6,10 @@
 //! a friendly `*_usd` field (f64 dollars) is included for valuations.
 
 use serde::Serialize;
+use utoipa::ToSchema;
 
 /// A recent contract event emitted by the indexer.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ToSchema)]
 pub struct Event {
     pub id: u64,
     pub contract: String,
@@ -27,7 +28,7 @@ pub struct Event {
 /// [`crate::indexer::diagnostics::parse_diagnostic_events`]; malformed or
 /// unrecognized events are logged and skipped there, never surfaced here as
 /// a panic.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ToSchema)]
 pub struct DiagnosticEventRecord {
     /// Contract address that emitted the event (strkey), when present.
     pub contract: Option<String>,
@@ -50,7 +51,7 @@ pub struct DiagnosticEventRecord {
 
 /// A tokenized real-world asset, joined from the registry entry and the token
 /// contract metadata.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ToSchema)]
 pub struct Asset {
     pub id: u64,
     pub token_contract: String,
@@ -81,7 +82,7 @@ pub struct Asset {
 }
 
 /// A single holder of an asset token.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Holder {
     pub address: String,
     /// Balance in base units (raw i128, as a string).
@@ -91,7 +92,7 @@ pub struct Holder {
 }
 
 /// A single asset holding by an address across all assets.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AddressHolding {
     pub address: String,
     pub asset_id: u64,
@@ -102,7 +103,7 @@ pub struct AddressHolding {
 }
 
 /// Compliance status for a single address within an asset.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AddressCompliance {
     pub address: String,
     pub asset_id: u64,
@@ -114,7 +115,7 @@ pub struct AddressCompliance {
 }
 
 /// Aggregate, non-PII summary of an asset's compliance allowlist.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ToSchema)]
 pub struct ComplianceSummary {
     /// Total addresses that have ever been added to the allowlist.
     pub total_records: usize,
@@ -136,14 +137,14 @@ pub struct ComplianceSummary {
     pub jurisdictions: Vec<JurisdictionCount>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct JurisdictionCount {
     pub jurisdiction: String,
     pub count: usize,
 }
 
 /// A dividend distribution for an asset.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Distribution {
     pub id: u64,
     pub asset_token: String,
@@ -173,7 +174,7 @@ pub struct Distribution {
 }
 
 /// Platform-wide statistics.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, ToSchema)]
 pub struct Stats {
     pub total_assets: usize,
     pub active_assets: usize,
@@ -190,7 +191,7 @@ pub struct Stats {
 }
 
 /// Standard error body returned by the API.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ToSchema)]
 pub struct ApiErrorBody {
     pub error: String,
     pub message: String,

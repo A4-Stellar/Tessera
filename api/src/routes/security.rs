@@ -18,13 +18,14 @@ pub struct AnomalyQuery {
     pub min_z: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AnomaliesResponse {
     pub threshold: f64,
     pub count: usize,
     pub flags: Vec<RiskFlag>,
 }
 
+#[utoipa::path(get, path="/v1/security/anomalies", tag="Security", responses((status=200, description="Active anomaly flags", body=AnomaliesResponse)))]
 pub async fn list(
     State(state): State<AppState>,
     Query(q): Query<AnomalyQuery>,

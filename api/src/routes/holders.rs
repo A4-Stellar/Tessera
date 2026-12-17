@@ -33,6 +33,16 @@ pub struct HolderQuery {
 }
 
 /// Holder list for an asset, sorted by balance descending.
+#[utoipa::path(
+    get,
+    path = "/v1/assets/{id}/holders",
+    tag = "Holders",
+    params(("id" = u64, Path, description = "Asset registry id")),
+    responses(
+        (status = 200, description = "Asset holders", body = Vec<Holder>),
+        (status = 404, description = "Asset not found")
+    )
+)]
 pub async fn list(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -154,6 +164,7 @@ async fn aggregate(state: AppState, headers: &HeaderMap, id: u64) -> Response {
 }
 
 /// Portfolio of assets held by a single address, sorted by balance descending.
+#[utoipa::path(get, path="/v1/holders/{address}", tag="Holders", responses((status=200, description="Address holdings", body=Vec<AddressHolding>), (status=404, description="Address not found")))]
 pub async fn by_address(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -187,6 +198,7 @@ pub async fn by_address(
 }
 
 /// Compliance view for a single address, showing which assets it currently holds.
+#[utoipa::path(get, path="/v1/holders/{address}/compliance", tag="Compliance", responses((status=200, description="Address compliance", body=Vec<crate::models::AddressCompliance>)))]
 pub async fn by_address_compliance(
     State(state): State<AppState>,
     Path(address): Path<String>,

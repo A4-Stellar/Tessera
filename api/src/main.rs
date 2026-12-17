@@ -56,6 +56,11 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         std::process::exit(healthcheck::run());
     }
+    // Canonical, reproducible OpenAPI JSON for CI parity and documentation.
+    if std::env::args().nth(1).as_deref() == Some("openapi") {
+        print!("{}", routes::openapi::dump_json());
+        return;
+    }
 
     init_tracing();
 

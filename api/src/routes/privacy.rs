@@ -86,13 +86,13 @@ pub struct BudgetQuery {
     pub api_key: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct BudgetEndpointConfig {
     pub epsilon: f64,
     pub delta: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct BudgetReport {
     pub enabled: bool,
     pub limit_epsilon: f64,
@@ -105,6 +105,7 @@ pub struct BudgetReport {
 /// `GET /v1/admin/privacy/budget` — per-key privacy-budget consumption.
 ///
 /// Requires `Authorization: Bearer <RWA_ADMIN_TOKEN>`.
+#[utoipa::path(get, path="/v1/admin/privacy/budget", tag="Privacy", responses((status=200, description="Privacy budget report", body=BudgetReport), (status=401, description="Admin authorization required")))]
 pub async fn budget(
     headers: HeaderMap,
     State(state): State<AppState>,

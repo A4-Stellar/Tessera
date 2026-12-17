@@ -40,7 +40,7 @@ pub const FORENSICS_RATE_LIMIT_SECONDS: u64 = 3600;
 /// Static timestamp of last successful forensic replay execution (epoch seconds).
 static LAST_FORENSICS_RUN: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ForensicsReplayQuery {
     pub from_ledger: u32,
     pub to_ledger: u32,
@@ -49,7 +49,7 @@ pub struct ForensicsReplayQuery {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct StateDiscrepancy {
     pub key_hex: String,
     pub expected_value_hex: Option<String>,
@@ -58,7 +58,7 @@ pub struct StateDiscrepancy {
     pub affected_ledger: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ForensicsReport {
     pub report_id: String,
     pub contract_id: String,
@@ -85,6 +85,23 @@ pub fn reset_rate_limit_for_tests() {
 }
 
 /// Replay contract events and reconstruct state for audit forensics.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/forensics/replay",
+    tag = "Forensics",
+    params(
+        ("from_ledger" = u32, Query, description = "First ledger to replay"),
+        ("to_ledger" = u32, Query, description = "Last ledger to replay"),
+        ("contract_id" = String, Query, description = "Soroban contract id"),
+        ("dry_run" = bool, Query, description = "Reconstruct without persisting an attestation")
+    ),
+    responses(
+        (status = 200, description = "Forensic replay report", body = ForensicsReport),
+        (status = 400, description = "Invalid ledger range or contract id"),
+        (status = 401, description = "Admin authorization required"),
+        (status = 429, description = "Replay is limited to once per hour")
+    )
+)]
 pub async fn replay_forensics(
     headers: HeaderMap,
     State(state): State<AppState>,

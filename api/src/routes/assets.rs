@@ -62,6 +62,22 @@ fn apply_fieldset(value: &serde_json::Value, requested: Option<&str>) -> serde_j
 ///
 /// Supports optional `?asset_type=`, `?active=`, `?offset=`, `?limit=` and
 /// `?fields=` query filters.
+#[utoipa::path(
+    get,
+    path = "/v1/assets",
+    tag = "Assets",
+    params(
+        ("asset_type" = Option<String>, Query, description = "Filter by asset class"),
+        ("active" = Option<bool>, Query, description = "Filter by active status"),
+        ("offset" = Option<usize>, Query, description = "Skip matching assets"),
+        ("limit" = Option<usize>, Query, description = "Maximum number of assets"),
+        ("fields" = Option<String>, Query, description = "Comma-separated sparse fieldset")
+    ),
+    responses(
+        (status = 200, description = "Tokenized asset list"),
+        (status = 400, description = "Invalid query")
+    )
+)]
 pub async fn list(
     State(state): State<AppState>,
     Query(query): Query<AssetQuery>,
@@ -118,6 +134,7 @@ pub struct AssetEventsQuery {
 /// `?include_diagnostics=true` is required to populate `diagnostics`;
 /// otherwise it's returned empty so the endpoint's shape stays stable
 /// regardless of the query flag.
+#[utoipa::path(get, path="/v1/assets/{id}/events", tag="Assets", responses((status=200, description="Asset events"), (status=404, description="Asset not found")))]
 pub async fn events(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -140,6 +157,16 @@ pub async fn events(
 }
 
 /// Full detail for a single asset by its registry id.
+#[utoipa::path(
+    get,
+    path = "/v1/assets/{id}",
+    tag = "Assets",
+    params(("id" = u64, Path, description = "Asset registry id")),
+    responses(
+        (status = 200, description = "Asset detail", body = crate::models::Asset),
+        (status = 404, description = "Asset not found")
+    )
+)]
 pub async fn detail(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -172,6 +199,7 @@ pub struct AssetAnalyticsQuery {
 /// Pre-computed sliding and tumbling window analytics for an asset.
 ///
 /// Backs `GET /assets/:id/metrics/analytics` (Issue #96).
+#[utoipa::path(get, path="/v1/assets/{id}/metrics/analytics", tag="Analytics", responses((status=200, description="Asset velocity analytics"), (status=404, description="Asset not found")))]
 pub async fn analytics(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -201,6 +229,7 @@ pub async fn analytics(
 /// Holder concentration (Gini, HHI) and 24h transaction velocity for an asset.
 ///
 /// Backs `GET /assets/:id/analytics` (issue #160).
+#[utoipa::path(get, path="/v1/assets/{id}/analytics", tag="Analytics", responses((status=200, description="Concentration analytics"), (status=404, description="Asset not found")))]
 pub async fn concentration_analytics(
     State(state): State<AppState>,
     Path(id): Path<u64>,

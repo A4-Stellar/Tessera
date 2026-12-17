@@ -178,7 +178,7 @@ fn store() -> &'static RwLock<Store> {
 /// A SEP-24 deposit transaction. Also the JSON shape returned inside the
 /// SEP-24 `{ "transaction": {…} }` envelope. The one-time `token` is never
 /// serialised back to callers (it is only returned by the deposit endpoint).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct Transaction {
     pub id: String,
     /// SEP-24 `kind`: this module implements deposits only.
@@ -221,7 +221,7 @@ pub struct Transaction {
     pub signed_transaction: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct DepositRequest {
     pub account: String,
     pub asset_code: String,
@@ -230,19 +230,19 @@ pub struct DepositRequest {
     pub email: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct TransactionQuery {
     pub id: String,
     pub token: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ListQuery {
     pub account: String,
     pub token: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct KycRequest {
     pub first_name: Option<String>,
     pub last_name: Option<String>,
@@ -523,6 +523,7 @@ pub async fn register_allowlist_entry(address: &str) -> AllowlistOutcome {
 // ---------------------------------------------------------------------------
 
 /// `GET /.well-known/stellar.toml` — anchor discovery metadata.
+#[utoipa::path(get, path="/.well-known/stellar.toml", tag="SEP24", responses((status=200, description="Stellar anchor TOML")))]
 pub async fn stellar_toml() -> impl IntoResponse {
     let cfg = Sep24Config::from_env();
     let mut lines = vec![
@@ -542,6 +543,7 @@ pub async fn stellar_toml() -> impl IntoResponse {
 /// `POST /sep24/transactions/deposit/interactive` — begin an interactive
 /// deposit. Returns the interactive URL (SEP-24 `url` + `type`) plus the
 /// transaction id and one-time token the UI needs for polling.
+#[utoipa::path(post, path="/sep24/transactions/deposit/interactive", tag="SEP24", request_body=DepositRequest, responses((status=200, description="Interactive deposit")))]
 pub async fn interactive_deposit(
     Json(req): Json<DepositRequest>,
 ) -> Result<Json<Value>, ApiError> {
@@ -620,6 +622,7 @@ pub async fn interactive_deposit(
 }
 
 /// `GET /sep24/transaction?id=…&token=…` — SEP-24 transaction envelope.
+#[utoipa::path(get, path="/sep24/transaction", tag="SEP24", responses((status=200, description="SEP24 transaction")))]
 pub async fn get_transaction(
     Query(query): Query<TransactionQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -636,6 +639,7 @@ pub async fn get_transaction(
 /// `GET /sep24/transactions?account=<G...>&token?=` — list an account's
 /// deposits. When a token is supplied only transactions carrying it are
 /// returned (useful for a single interactive session).
+#[utoipa::path(get, path="/sep24/transactions", tag="SEP24", responses((status=200, description="SEP24 transactions")))]
 pub async fn list_transactions(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -660,6 +664,7 @@ pub async fn list_transactions(
 /// Internal helper (called by the compliance service after it observes the
 /// user's external transfer): `pending_user_transfer_start` → `pending_external`.
 /// Idempotent for transactions already past that state.
+#[utoipa::path(post, path="/sep24/transactions/{id}/confirm_external", tag="SEP24", responses((status=200, description="Transaction confirmed")))]
 pub async fn confirm_external(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let tx = update(&id, |tx| {
         if tx.status == "pending_user_transfer_start" {
@@ -680,6 +685,7 @@ pub async fn confirm_external(Path(id): Path<String>) -> Result<Json<Value>, Api
 /// A signing failure is logged but does not block completion: the accounting
 /// state is settled and signing can be retried by operations. This keeps the
 /// demo independent of `SEP24_SIGNING_SERVICE_URL` availability.
+#[utoipa::path(post, path="/sep24/transactions/{id}/complete", tag="SEP24", responses((status=200, description="Transaction completed")))]
 pub async fn complete(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let current = lookup(&id)
         .ok_or_else(|| ApiError::NotFound(format!("no transaction with id {id}")))?;
@@ -715,6 +721,7 @@ pub async fn complete(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
 /// `POST /sep24/transactions/:id/kyc` — collect KYC, set status `pending`,
 /// then invoke the allowlist compliance hook (issue #77). Without a configured
 /// compliance service KYC is marked `needs_review` for manual processing.
+#[utoipa::path(post, path="/sep24/transactions/{id}/kyc", tag="SEP24", request_body=KycRequest, responses((status=200, description="KYC submitted")))]
 pub async fn submit_kyc(
     Path(id): Path<String>,
     Json(kyc): Json<KycRequest>,
@@ -747,6 +754,7 @@ pub async fn submit_kyc(
 /// an external cron. Scans approved KYC records older than
 /// `SEP24_REVERIFY_INTERVAL_DAYS` (default 365), re-runs the allowlist hook,
 /// and marks them `reverification_required`.
+#[utoipa::path(post, path="/sep24/admin/reverify", tag="SEP24", responses((status=200, description="Reverification complete")))]
 pub async fn reverify() -> Result<Json<Value>, ApiError> {
     let cfg = Sep24Config::from_env();
     let due = due_transactions(Utc::now(), cfg.reverify_interval_days);
@@ -767,6 +775,7 @@ pub async fn reverify() -> Result<Json<Value>, ApiError> {
 
 /// `GET /sep24/admin/reverify/due` — list KYC approvals currently overdue for
 /// re-verification without mutating them. Useful for cron dashboards.
+#[utoipa::path(get, path="/sep24/admin/reverify/due", tag="SEP24", responses((status=200, description="Due transactions")))]
 pub async fn reverify_due() -> Result<Json<Value>, ApiError> {
     let cfg = Sep24Config::from_env();
     let due = due_transactions(Utc::now(), cfg.reverify_interval_days);

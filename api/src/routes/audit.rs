@@ -40,7 +40,7 @@ pub struct EntriesQuery {
 }
 
 /// Paginated audit entries response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PaginatedEntriesResponse {
     pub entries: Vec<AuditEntry>,
     pub total: usize,
@@ -49,7 +49,7 @@ pub struct PaginatedEntriesResponse {
 }
 
 /// Detailed single entry response with cryptographic Merkle proof.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EntryDetailResponse {
     pub entry: AuditEntry,
     pub inclusion_proof: Option<MerkleProof>,
@@ -57,7 +57,7 @@ pub struct EntryDetailResponse {
 }
 
 /// Request body for `POST /v1/audit/entries`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateAuditEntryRequest {
     pub action: AuditAction,
     pub actor: String,
@@ -67,7 +67,7 @@ pub struct CreateAuditEntryRequest {
 }
 
 /// Request body for `POST /v1/audit/anchor`.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, utoipa::ToSchema)]
 pub struct PublishAnchorRequest {
     pub ledger_sequence: Option<u32>,
 }
@@ -75,6 +75,12 @@ pub struct PublishAnchorRequest {
 /// Mathematical verification endpoint allowing external auditors to prove log integrity.
 ///
 /// `GET /v1/audit/verify`
+#[utoipa::path(
+    get,
+    path = "/v1/audit/verify",
+    tag = "Audit",
+    responses((status = 200, description = "Audit verification"))
+)]
 pub async fn verify(
     State(state): State<AppState>,
     Query(query): Query<VerifyQuery>,
@@ -86,6 +92,7 @@ pub async fn verify(
 /// Paginated retrieval of audit log entries.
 ///
 /// `GET /v1/audit/entries`
+#[utoipa::path(get, path="/v1/audit/entries", tag="Audit", responses((status=200, description="Paginated audit entries")))]
 pub async fn list_entries(
     State(state): State<AppState>,
     Query(query): Query<EntriesQuery>,
@@ -106,6 +113,7 @@ pub async fn list_entries(
 /// Fetch a single audit log entry by sequence, including its Merkle inclusion proof.
 ///
 /// `GET /v1/audit/entries/:sequence`
+#[utoipa::path(get, path="/v1/audit/entries/{sequence}", tag="Audit", responses((status=200, description="Audit entry"), (status=404, description="Entry not found")))]
 pub async fn get_entry(
     State(state): State<AppState>,
     Path(sequence): Path<u64>,
@@ -128,13 +136,14 @@ pub async fn get_entry(
     }))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AuditMmrRootResponse {
     pub leaf_count: usize,
     pub root: String,
 }
 
 /// Returns the current audit MMR root.
+#[utoipa::path(get, path="/v1/audit/mmr", tag="Audit", responses((status=200, description="Audit MMR root")))]
 pub async fn mmr_root(State(state): State<AppState>) -> Json<AuditMmrRootResponse> {
     let (root, leaf_count) = state.audit.audit_mmr_root().await;
     Json(AuditMmrRootResponse {
@@ -144,6 +153,7 @@ pub async fn mmr_root(State(state): State<AppState>) -> Json<AuditMmrRootRespons
 }
 
 /// Returns an audit MMR inclusion proof for a 1-indexed audit sequence.
+#[utoipa::path(get, path="/v1/audit/{entry_id}/proof", tag="Audit", responses((status=200, description="Audit MMR proof"), (status=404, description="Proof not found")))]
 pub async fn mmr_proof(
     State(state): State<AppState>,
     Path(sequence): Path<u64>,
@@ -163,6 +173,7 @@ pub async fn mmr_proof(
 /// List all published root hash anchors on the Stellar ledger.
 ///
 /// `GET /v1/audit/anchors`
+#[utoipa::path(get, path="/v1/audit/anchors", tag="Audit", responses((status=200, description="Published audit anchors")))]
 pub async fn list_anchors(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AnchorRecord>>, ApiError> {
@@ -173,6 +184,7 @@ pub async fn list_anchors(
 /// Publish the current audit log root hash to the Stellar ledger as a 32-byte memo hash.
 ///
 /// `POST /v1/audit/anchor`
+#[utoipa::path(post, path="/v1/audit/anchor", tag="Audit", request_body=PublishAnchorRequest, responses((status=200, description="Anchor published")))]
 pub async fn publish_anchor(
     State(state): State<AppState>,
     Json(payload): Json<PublishAnchorRequest>,
@@ -193,6 +205,7 @@ pub async fn publish_anchor(
 /// Record a new administrative action into the tamper-proof append-only audit log.
 ///
 /// `POST /v1/audit/entries`
+#[utoipa::path(post, path="/v1/audit/entries", tag="Audit", request_body=CreateAuditEntryRequest, responses((status=200, description="Audit entry created")))]
 pub async fn create_entry(
     State(state): State<AppState>,
     Json(payload): Json<CreateAuditEntryRequest>,

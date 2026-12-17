@@ -56,7 +56,7 @@ use crate::indexer::AppState;
 /// RFC 9380 generator derivation. It intentionally does not use
 /// `ark-bulletproofs`, whose proof format is incompatible. Ownership remains
 /// unsupported until its statement and key format are defined.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofType {
     BalanceRange,
@@ -73,7 +73,7 @@ pub(super) struct RangePublicInputs {
     pub(super) context: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct VerifyProofRequest {
     pub proof_type: ProofType,
     /// Hex-encoded bytes. For compliance this is JSON-serialized SorobanProof.
@@ -81,7 +81,7 @@ pub struct VerifyProofRequest {
     pub public_inputs: serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct VerifyProofResponse {
     pub asset_id: String,
     pub proof_type: ProofType,
@@ -138,6 +138,12 @@ type BlsHashToCurve =
     MapToCurveBasedHasher<BlsG1Projective, DefaultFieldHasher<Sha256, 128>, WBMap<BlsG1Config>>;
 
 /// Verify an asset proof. Router wiring is intentionally left to the caller.
+#[utoipa::path(
+    post,
+    path = "/v1/assets/{id}/proofs/verify",
+    tag = "Proofs",
+    responses((status = 200, description = "Proof verification result"))
+)]
 pub async fn verify(
     Path(asset_id): Path<String>,
     Json(request): Json<VerifyProofRequest>,
@@ -728,6 +734,7 @@ pub struct ProofQuery {
     pub account: Option<String>,
 }
 
+#[utoipa::path(get, path="/v1/proofs/mmr", tag="Proofs", responses((status=200, description="Checkpoint MMR root")))]
 pub async fn root(State(state): State<AppState>) -> Json<MmrRootResponse> {
     let mmr = state.mmr.read().expect("mmr lock");
     Json(MmrRootResponse {
@@ -737,6 +744,7 @@ pub async fn root(State(state): State<AppState>) -> Json<MmrRootResponse> {
     })
 }
 
+#[utoipa::path(get, path="/v1/proofs/mmr/{ledger_seq}", tag="Proofs", responses((status=200, description="Ledger MMR proof"), (status=404, description="Checkpoint not found")))]
 pub async fn proof(
     State(state): State<AppState>,
     Path(ledger_seq): Path<u32>,

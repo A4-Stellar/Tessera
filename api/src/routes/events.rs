@@ -6,6 +6,12 @@ use crate::indexer::AppState;
 use crate::models::Event;
 
 /// Recent contract events captured by the indexer.
+#[utoipa::path(
+    get,
+    path = "/v1/events",
+    tag = "Events",
+    responses((status = 200, description = "Recent contract events", body = Vec<Event>))
+)]
 pub async fn list(State(state): State<AppState>) -> Json<Vec<Event>> {
     Json(state.snapshot().events)
 }

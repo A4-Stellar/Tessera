@@ -10,6 +10,12 @@ use crate::indexer::AppState;
 use crate::models::Distribution;
 
 /// Distribution history for an asset, newest ledger first.
+#[utoipa::path(
+    get,
+    path = "/v1/assets/{id}/dividends",
+    tag = "Dividends",
+    responses((status = 200, description = "Asset distributions"))
+)]
 pub async fn list(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -24,6 +30,12 @@ pub async fn list(
 }
 
 /// `GET /assets/:id/distributions/:did` — a single distribution by id.
+#[utoipa::path(
+    get,
+    path = "/v1/assets/{id}/distributions/{did}",
+    tag = "Dividends",
+    responses((status = 200, description = "Distribution"), (status = 404, description = "Distribution not found"))
+)]
 pub async fn get_one(
     State(state): State<AppState>,
     Path((id, did)): Path<(u64, u64)>,

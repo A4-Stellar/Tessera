@@ -39,6 +39,12 @@ pub struct PacketsResponse {
 }
 
 /// `GET /v1/bridge/packets`
+#[utoipa::path(
+    get,
+    path = "/v1/bridge/packets",
+    tag = "Bridge",
+    responses((status = 200, description = "Bridge packets"))
+)]
 pub async fn packets(
     State(state): State<AppState>,
     Query(query): Query<PacketsQuery>,
@@ -82,6 +88,12 @@ pub struct ObservationResponse {
 }
 
 /// `POST /v1/admin/bridge/observations`
+#[utoipa::path(
+    post,
+    path = "/v1/admin/bridge/observations",
+    tag = "Bridge",
+    responses((status = 200, description = "Observation recorded"))
+)]
 pub async fn observe(
     State(state): State<AppState>,
     headers: HeaderMap,

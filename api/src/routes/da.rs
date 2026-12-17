@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::{indexer::AppState, routes::ApiError};
 
+#[utoipa::path(get, path="/v1/assets/{id}/da-proof", tag="Assets", responses((status=200, description="EigenDA proof"), (status=503, description="EigenDA unavailable")))]
 pub async fn da_proof(
     State(state): State<AppState>,
     Path(asset_id): Path<u64>,

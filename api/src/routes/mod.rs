@@ -35,6 +35,9 @@ pub mod slo;
 pub mod stats;
 pub mod time_travel;
 
+/// Machine-readable OpenAPI document and its canonical JSON dump.
+pub mod openapi;
+
 #[cfg(test)]
 mod test_support;
 
@@ -58,6 +61,7 @@ use axum::{
 };
 use serde_json::json;
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::cluster::leader_election::NodeRole;
 use crate::indexer::{AppState, POLL_INTERVAL};
@@ -213,7 +217,7 @@ pub fn router(state: AppState) -> Router {
         .route("/audit/anchor", axum::routing::post(audit::publish_anchor))
         .layer(middleware::from_fn_with_state(state.clone(), cache_headers));
 
-    Router::new()
+    let app = Router::new()
         .route("/", get(index))
         .route("/version", get(version))
         .route("/health", get(health))
@@ -303,6 +307,11 @@ pub fn router(state: AppState) -> Router {
         )
         // Issue #26: per-key differential-privacy budget consumption.
         .route("/v1/admin/privacy/budget", get(privacy::budget))
+        // Independent state reconstruction for audit forensics.
+        .route(
+            "/v1/admin/forensics/replay",
+            get(forensics::replay_forensics),
+        )
         // Issue #471: SLO alerting with multi-window burn rate and error budget report.
         .route(
             "/v1/admin/slo/report",
@@ -391,7 +400,19 @@ pub fn router(state: AppState) -> Router {
         // Outermost: scrub PII from every JSON/text response (issue #103).
         .layer(middleware::from_fn(
             crate::middleware::pii_scrubber::pii_scrub_middleware,
+        ));
+
+    if std::env::var("RWA_ENABLE_API_DOCS")
+        .ok()
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        app.merge(SwaggerUi::new("/v1/docs").url(
+            "/v1/docs/openapi.json",
+            openapi::document(),
         ))
+    } else {
+        app
+    }
 }
 
 /// Issue #7: per-route Prometheus request counts and latencies.
@@ -472,6 +493,12 @@ fn insert_cache_headers(headers: &mut HeaderMap, etag: &str) {
 }
 
 /// Root — a small self-describing index of the available endpoints.
+#[utoipa::path(
+    get,
+    path = "/",
+    tag = "Info",
+    responses((status = 200, description = "API index"))
+)]
 async fn index() -> Json<serde_json::Value> {
     Json(json!({
         "name": "Stellar RWA API",
@@ -510,6 +537,7 @@ async fn index() -> Json<serde_json::Value> {
             "GET /v1/proofs/mmr",
             "GET /v1/proofs/mmr/:ledger_seq?account=:address",
             "GET /v1/admin/privacy/budget",
+            "GET /v1/admin/forensics/replay",
             "POST /v1/admin/slo/report",
             "GET /v1/admin/slo/report",
             "POST /sandbox/reset",
@@ -532,6 +560,12 @@ async fn index() -> Json<serde_json::Value> {
 ///
 /// Returns the crate version from `Cargo.toml` and the API release label so
 /// clients can negotiate compatibility without parsing the root index body.
+#[utoipa::path(
+    get,
+    path = "/version",
+    tag = "Info",
+    responses((status = 200, description = "API version"))
+)]
 async fn version() -> Json<serde_json::Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -542,6 +576,7 @@ async fn version() -> Json<serde_json::Value> {
 /// Shadow-indexer health: reports the lag of the independent snapshot and
 /// the time of the last primary-vs-shadow verification (issue: silent XDR
 /// parsing bugs / missed events).
+#[utoipa::path(get, path="/v1/admin/health/shadow", tag="Operations", responses((status=200, description="Shadow indexer health")))]
 async fn shadow_health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let status = state.shadow.status();
     Json(serde_json::to_value(status).unwrap_or_else(|error| {
@@ -550,6 +585,15 @@ async fn shadow_health(State(state): State<AppState>) -> Json<serde_json::Value>
 }
 
 /// Liveness probe, reporting this node's leader-election role (issue #159).
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "Info",
+    responses(
+        (status = 200, description = "API healthy"),
+        (status = 503, description = "Index snapshot degraded")
+    )
+)]
 async fn health(State(state): State<AppState>) -> Response {
     let role = *state.node_role.borrow();
     let updated = state
@@ -586,6 +630,7 @@ async fn health(State(state): State<AppState>) -> Response {
 
 /// Prometheus scrape endpoint: indexer refresh latency, failure counts, last
 /// success timestamp, and per-asset read errors.
+#[utoipa::path(get, path="/metrics", tag="Operations", responses((status=200, description="Prometheus metrics"), (status=401, description="Authentication required")))]
 async fn metrics(headers: HeaderMap, State(state): State<AppState>) -> Response {
     let supplied = headers
         .get(header::AUTHORIZATION)

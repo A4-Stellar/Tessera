@@ -24,7 +24,7 @@ use super::ApiError;
 use crate::indexer::AppState;
 use crate::storage::ipfs::{sha3_256_hex, IpfsClient, IpfsConfig};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ProspectusResponse {
     pub asset_id: u64,
     pub prospectus_cid: String,
@@ -33,7 +33,7 @@ pub struct ProspectusResponse {
     pub ledger: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ProspectusHistoryResponse {
     pub asset_id: u64,
     pub total_versions: usize,
@@ -120,6 +120,7 @@ pub async fn upload_prospectus(
 }
 
 /// Retrieve the active prospectus for an asset.
+#[utoipa::path(get, path="/v1/assets/{id}/prospectus", tag="Prospectus", responses((status=200, description="Active prospectus", body=ProspectusResponse), (status=404, description="Prospectus not found")))]
 pub async fn get_prospectus(
     Path(id): Path<u64>,
     State(_state): State<AppState>,
@@ -138,6 +139,7 @@ pub async fn get_prospectus(
 }
 
 /// Retrieve the full prospectus amendment history for an asset.
+#[utoipa::path(get, path="/v1/assets/{id}/prospectus/history", tag="Prospectus", responses((status=200, description="Prospectus history", body=ProspectusHistoryResponse)))]
 pub async fn get_prospectus_history(
     Path(id): Path<u64>,
     State(_state): State<AppState>,

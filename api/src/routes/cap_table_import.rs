@@ -23,7 +23,7 @@ use crate::services::edgar::{reconcile, OnChainHolder, ReconciliationReport, Rep
 
 const MAX_FILINGS: usize = 40;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ImportRequest {
     pub asset_id: u64,
     /// Issuer CIK, with or without leading zeros.
@@ -37,7 +37,7 @@ pub struct ImportRequest {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SignedReport {
     pub report: ReconciliationReport,
     pub signature: ReportSignature,
@@ -52,6 +52,7 @@ fn now() -> String {
 }
 
 /// `POST /v1/admin/cap-table/import-edgar`
+#[utoipa::path(post, path="/v1/admin/cap-table/import-edgar", tag="CapTable", request_body=ImportRequest, responses((status=200, description="EDGAR import reconciled", body=SignedReport)))]
 pub async fn import_edgar(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -128,6 +129,7 @@ pub struct SignRequest {
 }
 
 /// `POST /v1/admin/cap-table/reports/sign`
+#[utoipa::path(post, path="/v1/admin/cap-table/reports/sign", tag="CapTable", request_body=SignRequest, responses((status=200, description="Signed report")))]
 pub async fn sign_report(
     State(state): State<AppState>,
     headers: HeaderMap,
