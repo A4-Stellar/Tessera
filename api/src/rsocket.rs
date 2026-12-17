@@ -15,6 +15,7 @@ use tokio::time::interval;
 use crate::indexer::AppState;
 use crate::models::Event;
 
+#[utoipa::path(get, path="/v1/rsocket", tag="Realtime", responses((status=101, description="RSocket WebSocket upgrade")))]
 pub async fn handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_rsocket(socket, state))
 }

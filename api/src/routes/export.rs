@@ -99,6 +99,7 @@ pub struct ExportQuery {
 /// Export the cap-table for an asset as CSV or Apache Parquet.
 ///
 /// Route: `GET /v1/assets/:id/export?format=csv|parquet&ledger=<u32>`
+#[utoipa::path(get, path="/v1/assets/{id}/export", tag="Assets", responses((status=200, description="Exported cap table"), (status=404, description="Asset not found")))]
 pub async fn export(
     State(state): State<AppState>,
     Path(id): Path<u64>,

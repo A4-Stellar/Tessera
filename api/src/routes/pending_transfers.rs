@@ -29,7 +29,7 @@ pub struct PendingQuery {
     pub signer: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingTransferItem {
     #[serde(flatten)]
     pub transfer: PendingTransferView,
@@ -42,7 +42,7 @@ pub struct PendingTransferItem {
     pub can_sign: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingTransfersResponse {
     pub asset_id: u64,
     pub compliance_contract: String,
@@ -86,6 +86,7 @@ fn compliance_contract(state: &AppState, id: u64) -> Result<String, ApiError> {
 }
 
 /// `GET /v1/assets/:id/pending-transfers`
+#[utoipa::path(get, path="/v1/assets/{id}/pending-transfers", tag="PendingTransfers", responses((status=200, description="Pending transfers", body=PendingTransfersResponse), (status=404, description="Asset not found")))]
 pub async fn list(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -109,7 +110,7 @@ pub async fn list(
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SignRequest {
     /// The board member's address; must match the `co_sign` argument.
     pub signer: String,
@@ -118,7 +119,7 @@ pub struct SignRequest {
     pub signed_transaction_xdr: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SignResponse {
     pub transfer_id: u64,
     pub signer: String,
@@ -133,6 +134,7 @@ pub struct SignResponse {
 }
 
 /// `POST /v1/assets/:id/pending-transfers/:transfer_id/sign`
+#[utoipa::path(post, path="/v1/assets/{id}/pending-transfers/{transfer_id}/sign", tag="PendingTransfers", request_body=SignRequest, responses((status=200, description="Signature recorded", body=SignResponse)))]
 pub async fn sign(
     State(state): State<AppState>,
     Path((id, transfer_id)): Path<(u64, u64)>,

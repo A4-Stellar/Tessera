@@ -25,6 +25,7 @@ struct RetryRequest {
 ///
 /// Requires `Authorization: Bearer <RWA_ADMIN_TOKEN>`. The endpoint answers
 /// 401 while the token is unset or empty, and 503 without a database.
+#[utoipa::path(post, path="/v1/admin/dlq/retry", tag="Operations", responses((status=200, description="DLQ retry report")))]
 pub async fn retry(
     headers: HeaderMap,
     State(state): State<AppState>,

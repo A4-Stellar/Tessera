@@ -13,6 +13,7 @@ use crate::indexer::AppState;
 use crate::models::Event;
 use crate::middleware::pii_scrubber::scrub_bytes;
 
+#[utoipa::path(get, path="/v1/ws", tag="Realtime", responses((status=101, description="WebSocket upgrade")))]
 pub async fn handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }

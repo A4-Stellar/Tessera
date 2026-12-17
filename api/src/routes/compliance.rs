@@ -10,6 +10,12 @@ use crate::indexer::AppState;
 use crate::models::{AddressCompliance, ComplianceSummary};
 
 /// Aggregate compliance summary for an asset (counts only — no addresses/PII).
+#[utoipa::path(
+    get,
+    path = "/v1/assets/{id}/compliance",
+    tag = "Compliance",
+    responses((status = 200, description = "Compliance summary", body = ComplianceSummary))
+)]
 pub async fn summary(
     State(state): State<AppState>,
     Path(id): Path<u64>,
@@ -22,6 +28,12 @@ pub async fn summary(
 }
 
 /// Compliance status for a single address across the assets it currently holds.
+#[utoipa::path(
+    get,
+    path = "/v1/compliance/{address}",
+    tag = "Compliance",
+    responses((status = 200, description = "Address compliance"))
+)]
 pub async fn for_address(
     State(state): State<AppState>,
     Path(address): Path<String>,

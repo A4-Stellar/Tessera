@@ -8,7 +8,9 @@ use soroban_sdk::{
 use tessera_asset_token::{AssetTokenContract, AssetTokenContractClient};
 use tessera_compliance::{ComplianceContract, ComplianceContractClient};
 
-use crate::{Error, InstructionStatus, SettlementContract, SettlementContractClient, TradeLeg};
+use crate::{
+    Error, InstructionStatus, NetDelta, SettlementContract, SettlementContractClient, TradeLeg,
+};
 
 struct Market<'a> {
     env: Env,
@@ -496,6 +498,43 @@ fn due_instruction(m: &Market, amount: i128, payment: i128, due: u32) -> u32 {
     )
 }
 
+fn net_delta(account: &Address, token: &Address, amount: i128) -> NetDelta {
+    NetDelta {
+        account: account.clone(),
+        token: token.clone(),
+        amount,
+    }
+}
+
+fn add_delta(
+    deltas: &mut soroban_sdk::Vec<NetDelta>,
+    account: &Address,
+    token: &Address,
+    amount: i128,
+) {
+    if let Some(index) = deltas
+        .iter()
+        .position(|delta| delta.account == *account && delta.token == *token)
+    {
+        let mut delta = deltas.get(index as u32).unwrap();
+        delta.amount += amount;
+        deltas.set(index as u32, delta);
+    } else {
+        deltas.push_back(net_delta(account, token, amount));
+    }
+}
+
+fn remove_zero_deltas(deltas: &mut soroban_sdk::Vec<NetDelta>) {
+    let mut index = 0;
+    while index < deltas.len() {
+        if deltas.get(index).unwrap().amount == 0 {
+            deltas.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
 #[test]
 fn dvp_instruction_settles_both_legs_atomically() {
     let m = setup();
@@ -608,4 +647,276 @@ fn failure_without_guarantee_reverts() {
     );
     assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Pending);
     assert_eq!(balance(&m, &m.real_estate, &m.a), 500);
+}
+
+#[test]
+fn bilateral_seller_funding_default_uses_seller_margin() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 600, 1_000, due);
+    StellarAssetClient::new(&m.env, &m.usdc).mint(&m.a, &1_000);
+    m.engine.deposit_margin(&m.a, &m.usdc, &1_000);
+    m.env.ledger().set_sequence_number(due);
+
+    m.engine.settle(&id);
+
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Guaranteed);
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 500);
+    assert_eq!(balance(&m, &m.usdc, &m.c), 11_000);
+    assert_eq!(m.engine.margin_balance(&m.a, &m.usdc), 0);
+}
+
+#[test]
+fn bilateral_buyer_funding_default_uses_buyer_margin() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 100, 12_000, due);
+    m.compliance.add_to_allowlist(
+        &m.admin,
+        &m.engine.address,
+        &String::from_str(&m.env, "US"),
+        &0,
+    );
+    TokenClient::new(&m.env, &m.real_estate).transfer(&m.admin, &m.c, &100);
+    m.engine.deposit_margin(&m.c, &m.real_estate, &100);
+    m.env.ledger().set_sequence_number(due);
+
+    m.engine.settle(&id);
+
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Guaranteed);
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 600);
+    assert_eq!(balance(&m, &m.real_estate, &m.c), 0);
+    assert_eq!(balance(&m, &m.usdc, &m.c), 10_000);
+    assert_eq!(m.engine.margin_balance(&m.c, &m.real_estate), 0);
+}
+
+#[test]
+fn bilateral_seller_compliance_default_uses_seller_margin() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 100, 1_000, due);
+    StellarAssetClient::new(&m.env, &m.usdc).mint(&m.a, &1_000);
+    m.engine.deposit_margin(&m.a, &m.usdc, &1_000);
+    m.compliance.suspend(&m.admin, &m.a);
+    m.env.ledger().set_sequence_number(due);
+
+    m.engine.settle(&id);
+
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Guaranteed);
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 500);
+    assert_eq!(balance(&m, &m.usdc, &m.c), 11_000);
+    assert_eq!(m.engine.margin_balance(&m.a, &m.usdc), 0);
+}
+
+#[test]
+fn bilateral_buyer_compliance_default_uses_buyer_margin() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 100, 1_000, due);
+    m.compliance.add_to_allowlist(
+        &m.admin,
+        &m.engine.address,
+        &String::from_str(&m.env, "US"),
+        &0,
+    );
+    TokenClient::new(&m.env, &m.real_estate).transfer(&m.admin, &m.c, &100);
+    m.engine.deposit_margin(&m.c, &m.real_estate, &100);
+    m.compliance.suspend(&m.admin, &m.c);
+    m.env.ledger().set_sequence_number(due);
+
+    m.engine.settle(&id);
+
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Guaranteed);
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 600);
+    assert_eq!(balance(&m, &m.real_estate, &m.c), 0);
+    assert_eq!(m.engine.margin_balance(&m.c, &m.real_estate), 0);
+}
+
+#[test]
+fn net_batch_rejects_off_chain_delta_mismatch() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 100, 2_000, due);
+    m.env.ledger().set_sequence_number(due);
+    let deltas = vec![
+        &m.env,
+        net_delta(&m.a, &m.real_estate, -100),
+        net_delta(&m.c, &m.real_estate, 100),
+        net_delta(&m.c, &m.usdc, -1_999),
+        net_delta(&m.a, &m.usdc, 2_000),
+    ];
+
+    assert_eq!(
+        m.engine
+            .try_net_batch_settle(&vec![&m.env, id], &deltas),
+        Err(Ok(ce(Error::NetDeltaMismatch)))
+    );
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Pending);
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 500);
+}
+
+#[test]
+fn net_batch_uses_participant_margin_to_cover_shortfall() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 600, 1_000, due);
+    m.env.ledger().set_sequence_number(due);
+    let deltas = vec![
+        &m.env,
+        net_delta(&m.a, &m.real_estate, -600),
+        net_delta(&m.c, &m.real_estate, 600),
+        net_delta(&m.c, &m.usdc, -1_000),
+        net_delta(&m.a, &m.usdc, 1_000),
+    ];
+
+    assert_eq!(
+        m.engine
+            .try_net_batch_settle(&vec![&m.env, id], &deltas),
+        Err(Ok(ce(Error::InsufficientBalance)))
+    );
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 500);
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Pending);
+    m.compliance.add_to_allowlist(
+        &m.admin,
+        &m.engine.address,
+        &String::from_str(&m.env, "US"),
+        &0,
+    );
+    m.engine.deposit_margin(&m.a, &m.real_estate, &100);
+
+    assert_eq!(
+        m.engine
+            .net_batch_settle(&vec![&m.env, id], &deltas),
+        3
+    );
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 0);
+    assert_eq!(balance(&m, &m.real_estate, &m.c), 600);
+    assert_eq!(m.engine.margin_balance(&m.a, &m.real_estate), 0);
+    assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Settled);
+}
+
+#[test]
+fn net_batch_uses_margin_when_debtor_compliance_is_revoked() {
+    let m = setup();
+    let due = m.env.ledger().sequence() + 10;
+    let id = due_instruction(&m, 100, 1_000, due);
+    m.compliance.add_to_allowlist(
+        &m.admin,
+        &m.engine.address,
+        &String::from_str(&m.env, "US"),
+        &0,
+    );
+    m.engine.deposit_margin(&m.a, &m.real_estate, &100);
+    m.compliance.suspend(&m.admin, &m.a);
+    m.env.ledger().set_sequence_number(due);
+    let deltas = vec![
+        &m.env,
+        net_delta(&m.a, &m.real_estate, -100),
+        net_delta(&m.c, &m.real_estate, 100),
+        net_delta(&m.c, &m.usdc, -1_000),
+        net_delta(&m.a, &m.usdc, 1_000),
+    ];
+
+    assert_eq!(
+        m.engine
+            .net_batch_settle(&vec![&m.env, id], &deltas),
+        2
+    );
+    assert_eq!(balance(&m, &m.real_estate, &m.a), 400);
+    assert_eq!(balance(&m, &m.real_estate, &m.c), 100);
+    assert_eq!(m.engine.margin_balance(&m.a, &m.real_estate), 0);
+}
+
+#[test]
+fn net_batch_verifies_randomized_twenty_party_obligations() {
+    let m = setup();
+    let mut parties = soroban_sdk::Vec::new(&m.env);
+    for _ in 0..20 {
+        let party = Address::generate(&m.env);
+        m.compliance.add_to_allowlist(
+            &m.admin,
+            &party,
+            &String::from_str(&m.env, "US"),
+            &0,
+        );
+        TokenClient::new(&m.env, &m.real_estate).transfer(&m.admin, &party, &1_000);
+        StellarAssetClient::new(&m.env, &m.usdc).mint(&party, &10_000);
+        parties.push_back(party);
+    }
+
+    let due = m.env.ledger().sequence() + 10;
+    let mut ids = soroban_sdk::Vec::new(&m.env);
+    let mut deltas = soroban_sdk::Vec::new(&m.env);
+    let mut seed = 0x5eed_u32;
+
+    // A directed ring guarantees connected coverage; deterministic pseudo-
+    // random chords exercise varied debtor/creditor aggregation.
+    for i in 0..30u32 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let seller_index = if i < 20 { i } else { seed % 20 };
+        let buyer_index = if i < 20 {
+            (i + 1) % 20
+        } else {
+            let candidate = seed.rotate_left(11) % 20;
+            if candidate == seller_index {
+                (candidate + 1) % 20
+            } else {
+                candidate
+            }
+        };
+        let seller = parties.get(seller_index).unwrap();
+        let buyer = parties.get(buyer_index).unwrap();
+        let amount = (seed % 9 + 1) as i128;
+        let payment = amount * 3;
+        let id = m.engine.create_instruction(
+            &buyer,
+            &seller,
+            &m.real_estate,
+            &amount,
+            &m.usdc,
+            &payment,
+            &due,
+        );
+        ids.push_back(id);
+        add_delta(&mut deltas, &seller, &m.real_estate, -amount);
+        add_delta(&mut deltas, &buyer, &m.real_estate, amount);
+        add_delta(&mut deltas, &buyer, &m.usdc, -payment);
+        add_delta(&mut deltas, &seller, &m.usdc, payment);
+    }
+    remove_zero_deltas(&mut deltas);
+    m.env.ledger().set_sequence_number(due);
+
+    let mut before_re = soroban_sdk::Vec::new(&m.env);
+    let mut before_usdc = soroban_sdk::Vec::new(&m.env);
+    for party in parties.iter() {
+        before_re.push_back(balance(&m, &m.real_estate, &party));
+        before_usdc.push_back(balance(&m, &m.usdc, &party));
+    }
+
+    let transfer_count = m.engine.net_batch_settle(&ids, &deltas);
+    assert!(transfer_count > 0);
+    for id in ids.iter() {
+        assert_eq!(m.engine.get_instruction(&id).status, InstructionStatus::Settled);
+    }
+    for i in 0..parties.len() {
+        let party = parties.get(i).unwrap();
+        let re_delta = deltas
+            .iter()
+            .find(|delta| delta.account == party && delta.token == m.real_estate)
+            .map(|delta| delta.amount)
+            .unwrap_or(0);
+        let usdc_delta = deltas
+            .iter()
+            .find(|delta| delta.account == party && delta.token == m.usdc)
+            .map(|delta| delta.amount)
+            .unwrap_or(0);
+        assert_eq!(
+            balance(&m, &m.real_estate, &party),
+            before_re.get(i).unwrap() + re_delta
+        );
+        assert_eq!(
+            balance(&m, &m.usdc, &party),
+            before_usdc.get(i).unwrap() + usdc_delta
+        );
+    }
 }

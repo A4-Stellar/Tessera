@@ -174,11 +174,13 @@ impl SubscriptionRoot {
 
 pub type AppSchema = Schema<QueryRoot, EmptyMutation, SubscriptionRoot>;
 
-async fn graphql_handler(schema: axum::extract::Extension<AppSchema>, req: GraphQLRequest) -> GraphQLResponse {
+#[utoipa::path(post, path="/graphql", tag="GraphQL", responses((status=200, description="GraphQL response")))]
+pub(crate) async fn graphql_handler(schema: axum::extract::Extension<AppSchema>, req: GraphQLRequest) -> GraphQLResponse {
     schema.execute(req.into_inner()).await.into()
 }
 
-async fn graphiql() -> axum::response::Html<String> {
+#[utoipa::path(get, path="/graphql", tag="GraphQL", responses((status=200, description="GraphiQL HTML")))]
+pub(crate) async fn graphiql() -> axum::response::Html<String> {
     axum::response::Html(
         async_graphql::http::GraphiQLSource::build()
             .endpoint("/graphql")

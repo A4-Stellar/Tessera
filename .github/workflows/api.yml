@@ -4,10 +4,13 @@ on:
   push:
     paths:
       - "api/**"
+      - "docs/public/openapi.json"
       - ".github/workflows/api.yml"
   pull_request:
     paths:
       - "api/**"
+      - "docs/public/openapi.json"
+      - ".github/workflows/api.yml"
   schedule:
     # Daily, opt-in check against the live testnet RPC endpoint — separate
     # from the push/PR job so a flaky or down testnet never blocks merges.
@@ -34,6 +37,19 @@ jobs:
       # for weeks. Formatting is still enforced, just no longer as a mask.
       - name: Test
         run: cargo test
+      - name: OpenAPI parity
+        run: |
+          cargo run --quiet -- openapi > openapi.generated.json
+          python3 - <<'PY'
+          import json
+
+          with open("openapi.generated.json", "rb") as generated:
+              actual = json.load(generated)
+          with open("../docs/public/openapi.json", "rb") as published:
+              expected = json.load(published)
+          if actual != expected:
+              raise SystemExit("OpenAPI dump differs from docs/public/openapi.json")
+          PY
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Format check

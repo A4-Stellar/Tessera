@@ -3,12 +3,15 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use sha2::Digest;
 use std::collections::HashMap;
 use thiserror::Error;
 use serde_json::json;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelTelemetry { pub channel_id: String, pub sequence: u64, pub balance_a: i64, pub balance_b: i64, pub total_capacity: i64, pub finalized: bool }
+
+use crate::persistence::{PersistenceError, StateStore};
 
 #[derive(Error, Debug)]
 pub enum ChannelError {
@@ -22,6 +25,12 @@ pub enum ChannelError {
     InvalidSequence,
     #[error("Balances must sum to total channel capacity")]
     InvalidBalances,
+    #[error("A channel balance cannot be negative")]
+    NegativeBalance,
+    #[error("HTLC preimage does not match the payment hash")]
+    InvalidPreimage,
+    #[error("State persistence failed: {0}")]
+    Persistence(#[from] PersistenceError),
 }
 
 #[serde_as]
@@ -85,7 +94,10 @@ impl Channel {
 
     /// Check if balances sum to total capacity
     pub fn validate_balances(&self) -> Result<(), ChannelError> {
-        if self.balance_a + self.balance_b != self.total_capacity {
+        if self.balance_a < 0 || self.balance_b < 0 {
+            return Err(ChannelError::NegativeBalance);
+        }
+        if self.balance_a.checked_add(self.balance_b) != Some(self.total_capacity) {
             return Err(ChannelError::InvalidBalances);
         }
         Ok(())
@@ -94,6 +106,13 @@ impl Channel {
 
 pub struct ChannelManager {
     channels: HashMap<[u8; 32], Channel>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HtlcPreimage {
+    pub channel_id: [u8; 32],
+    pub payment_hash: [u8; 32],
+    pub preimage: [u8; 32],
 }
 
 impl ChannelManager {
@@ -137,30 +156,23 @@ impl ChannelManager {
     ) -> Result<ChannelState, ChannelError> {
         let channel = self.channels.get_mut(channel_id).ok_or(ChannelError::NotFound)?;
 
-        // Increment sequence
-        let new_sequence = channel.sequence + 1;
-
-        // Update state
-        channel.sequence = new_sequence;
-        channel.balance_a = new_balance_a;
-        channel.balance_b = new_balance_b;
-
-        // Validate balances
-        channel.validate_balances()?;
-
-        // Sign the new state
-        let msg = channel.message_to_sign();
+        let new_sequence = channel.sequence.checked_add(1).ok_or(ChannelError::InvalidSequence)?;
+        let mut candidate = channel.clone();
+        candidate.sequence = new_sequence;
+        candidate.balance_a = new_balance_a;
+        candidate.balance_b = new_balance_b;
+        candidate.validate_balances()?;
+        let msg = candidate.message_to_sign();
         let sig_a = signing_key_a.sign(&msg);
         let sig_b = signing_key_b.sign(&msg);
 
         let sig_a_bytes = sig_a.to_bytes();
         let sig_b_bytes = sig_b.to_bytes();
 
-        channel.sig_a = Some(sig_a_bytes);
-        channel.sig_b = Some(sig_b_bytes);
-
-        // Verify signatures
-        channel.verify_signatures()?;
+        candidate.sig_a = Some(sig_a_bytes);
+        candidate.sig_b = Some(sig_b_bytes);
+        candidate.verify_signatures()?;
+        *channel = candidate;
 
         Ok(ChannelState {
             channel_id: *channel_id,
@@ -177,34 +189,86 @@ impl ChannelManager {
         &mut self,
         state: ChannelState,
     ) -> Result<(), ChannelError> {
+        self.validate_state_update(&state)?;
         let channel = self.channels.get_mut(&state.channel_id).ok_or(ChannelError::NotFound)?;
-
-        // Verify sequence is increasing
-        if state.sequence <= channel.sequence {
-            return Err(ChannelError::InvalidSequence);
-        }
-
-        // Update channel with new state
         channel.sequence = state.sequence;
         channel.balance_a = state.balance_a;
         channel.balance_b = state.balance_b;
         channel.sig_a = Some(state.sig_a);
         channel.sig_b = Some(state.sig_b);
-
-        // Validate balances and signatures
-        channel.validate_balances()?;
-        channel.verify_signatures()?;
-
         Ok(())
+    }
+
+    /// Validate without changing memory so durable acceptance can persist first.
+    pub fn validate_state_update(&self, state: &ChannelState) -> Result<(), ChannelError> {
+        let current = self.channels.get(&state.channel_id).ok_or(ChannelError::NotFound)?;
+        if state.sequence <= current.sequence {
+            return Err(ChannelError::InvalidSequence);
+        }
+
+        let mut candidate = current.clone();
+        candidate.sequence = state.sequence;
+        candidate.balance_a = state.balance_a;
+        candidate.balance_b = state.balance_b;
+        candidate.sig_a = Some(state.sig_a);
+        candidate.sig_b = Some(state.sig_b);
+        candidate.validate_balances()?;
+        candidate.verify_signatures()
+    }
+
+    /// Persist the fully validated state before making it visible to callers.
+    pub fn accept_state_durably(
+        &mut self,
+        state: ChannelState,
+        store: &dyn StateStore,
+    ) -> Result<(), ChannelError> {
+        if let Some(current) = self.channels.get(&state.channel_id) {
+            if current.sequence == state.sequence
+                && current.balance_a == state.balance_a
+                && current.balance_b == state.balance_b
+                && current.sig_a == Some(state.sig_a)
+                && current.sig_b == Some(state.sig_b)
+            {
+                store.persist_state(&state)?;
+                return Ok(());
+            }
+        }
+        self.validate_state_update(&state)?;
+        store.persist_state(&state)?;
+        self.apply_state_update(state)
     }
 
     pub fn get_channel(&self, channel_id: &[u8; 32]) -> Option<&Channel> {
         self.channels.get(channel_id)
     }
 
+    /// Accept an HTLC preimage only after its hash is verified and durably stored.
+    pub fn accept_htlc_preimage(
+        &self,
+        preimage: HtlcPreimage,
+        store: &dyn StateStore,
+    ) -> Result<(), ChannelError> {
+        if self.get_channel(&preimage.channel_id).is_none() {
+            return Err(ChannelError::NotFound);
+        }
+        let actual_hash: [u8; 32] = sha2::Sha256::digest(preimage.preimage).into();
+        if actual_hash != preimage.payment_hash {
+            return Err(ChannelError::InvalidPreimage);
+        }
+        store.persist_preimage(&preimage)?;
+        Ok(())
+    }
+
     pub fn telemetry(&self, channel_id: &[u8; 32]) -> Option<ChannelTelemetry> {
         let c = self.channels.get(channel_id)?;
-        Some(ChannelTelemetry { channel_id: hex::encode(channel_id), sequence: c.sequence, balance_a: c.balance_a, balance_b: c.balance_b, total_capacity: c.total_capacity, finalized: c.sig_a.is_some() && c.sig_b.is_some() })
+        Some(ChannelTelemetry {
+            channel_id: hex::encode(channel_id),
+            sequence: c.sequence,
+            balance_a: c.balance_a,
+            balance_b: c.balance_b,
+            total_capacity: c.total_capacity,
+            finalized: c.sig_a.is_some() && c.sig_b.is_some(),
+        })
     }
 
     pub fn telemetry_json(&self, channel_id: &[u8; 32]) -> Option<serde_json::Value> {

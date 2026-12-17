@@ -47,7 +47,7 @@ pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 // Data Models
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, utoipa::ToSchema)]
 pub enum AuthMethod {
     #[serde(rename = "email")]
     Email,
@@ -57,7 +57,7 @@ pub enum AuthMethod {
     Totp,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct IdentityProvider {
     pub role: String,
     pub auth_method: AuthMethod,
@@ -65,19 +65,19 @@ pub struct IdentityProvider {
     pub verified: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SignerInfo {
     pub key: String,
     pub weight: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterAccountRequest {
     pub identities: Vec<IdentityProvider>,
     pub threshold: Option<usize>, // e.g. 2 for 2-of-3 social recovery
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterAccountResponse {
     pub address: String,
     pub signers: Vec<SignerInfo>,
@@ -86,7 +86,7 @@ pub struct RegisterAccountResponse {
     pub status: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AccountDetailsResponse {
     pub address: String,
     pub signers: Vec<SignerInfo>,
@@ -94,20 +94,20 @@ pub struct AccountDetailsResponse {
     pub threshold: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct IdentityProof {
     pub auth_method: AuthMethod,
     pub proof: String, // confirmation code or OTP response
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RecoverAccountRequest {
     pub new_signer_key: String, // Stellar G-address to be added
     pub identity_proofs: Vec<IdentityProof>,
     pub transaction_xdr: Option<String>, // Optional client-prepared envelope
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RecoverAccountResponse {
     pub address: String,
     pub status: String,
@@ -234,6 +234,7 @@ impl Sep30ServerState {
 
 /// POST /sep30/accounts/{address}
 /// Registers recovery identity providers (email, phone, TOTP)
+#[utoipa::path(post, path="/sep30/accounts/{address}", tag="SEP30", request_body=RegisterAccountRequest, responses((status=201, description="Account registered"), (status=400, description="Invalid registration")))]
 pub async fn register_account(
     State(state): State<Arc<Sep30ServerState>>,
     Path(address): Path<String>,
@@ -299,6 +300,7 @@ pub async fn register_account(
 
 /// GET /sep30/accounts/{address}
 /// Returns registered signers and identity providers
+#[utoipa::path(get, path="/sep30/accounts/{address}", tag="SEP30", responses((status=200, description="SEP30 account", body=AccountDetailsResponse), (status=404, description="Account not registered")))]
 pub async fn get_account(
     State(state): State<Arc<Sep30ServerState>>,
     Path(address): Path<String>,
@@ -344,6 +346,7 @@ pub async fn get_account(
 
 /// PUT /sep30/accounts/{address}/recover
 /// With verified identity proofs, returns a signed XDR transaction that adds a new signing key.
+#[utoipa::path(put, path="/sep30/accounts/{address}/recover", tag="SEP30", request_body=RecoverAccountRequest, responses((status=200, description="Recovery transaction")))]
 pub async fn recover_account(
     State(state): State<Arc<Sep30ServerState>>,
     Path(address): Path<String>,

@@ -74,7 +74,7 @@ pub struct PortfolioQuery {
 }
 
 /// Comprehensive portfolio performance response for an investor address.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct HolderPortfolioResponse {
     /// Evaluated investor account address.
     pub address: String,
@@ -91,7 +91,7 @@ pub struct HolderPortfolioResponse {
 }
 
 /// Summary of investor's portfolio valuation and cumulative capital flows.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct PortfolioSummary {
     /// Current aggregate market value of all held assets in USD.
     pub total_valuation_usd: f64,
@@ -110,7 +110,7 @@ pub struct PortfolioSummary {
 }
 
 /// Per-asset breakdown in investor portfolio.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct PortfolioHoldingDetail {
     pub asset_id: u64,
     pub asset_name: String,
@@ -130,7 +130,7 @@ pub struct PortfolioHoldingDetail {
 }
 
 /// A dividend distribution credited to or claimed by the investor.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct PortfolioDividendPayout {
     pub distribution_id: u64,
     pub asset_id: u64,
@@ -142,7 +142,7 @@ pub struct PortfolioDividendPayout {
 }
 
 /// Advanced financial return metrics computed for the portfolio.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct PortfolioPerformance {
     /// Time-Weighted Return (TWR) as a decimal ratio (e.g., 0.1525 for 15.25%).
     pub time_weighted_return: f64,
@@ -159,7 +159,7 @@ pub struct PortfolioPerformance {
 }
 
 /// Data point in the chronological portfolio performance timeline for charting.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct PortfolioTimeSeriesPoint {
     /// ISO 8601 / RFC3339 timestamp.
     pub timestamp: String,
@@ -192,6 +192,7 @@ pub struct TimelineEntry {
 }
 
 /// Main handler for `GET /v1/holders/:address/portfolio`.
+#[utoipa::path(get, path="/v1/holders/{address}/portfolio", tag="Portfolio", responses((status=200, description="Address portfolio", body=HolderPortfolioResponse), (status=400, description="Invalid portfolio query")))]
 pub async fn get_portfolio(
     State(state): State<AppState>,
     Path(address): Path<String>,

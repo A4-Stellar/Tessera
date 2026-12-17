@@ -28,6 +28,7 @@ pub fn versions_map() -> &'static DeprecationMap {
 
 /// `GET /v1/meta/versions`: lifecycle status and sunset schedule for every API
 /// version, including per-path deprecations.
+#[utoipa::path(get, path="/v1/meta/versions", tag="Info", responses((status=200, description="Version and deprecation catalogue")))]
 pub async fn versions() -> Response {
     (StatusCode::OK, Json(versions_map().versions_response())).into_response()
 }

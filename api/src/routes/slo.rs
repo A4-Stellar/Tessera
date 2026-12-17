@@ -109,7 +109,7 @@ pub struct AlertRunbook {
 }
 
 /// Full SLO status and error budget report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SloReportResponse {
     pub generated_at: String,
     pub availability: SloMetrics,
@@ -125,6 +125,7 @@ pub struct SloReportResponse {
 ///
 /// Supports both GET and POST requests. When `RWA_ADMIN_TOKEN` is set, requires
 /// `Authorization: Bearer <token>`.
+#[utoipa::path(get, path="/v1/admin/slo/report", tag="SLO", responses((status=200, description="SLO report", body=SloReportResponse)))]
 pub async fn slo_report(
     headers: HeaderMap,
     State(state): State<AppState>,
