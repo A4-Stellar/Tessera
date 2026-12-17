@@ -154,6 +154,14 @@ async fn main() {
         Ok(Some(router)) => {
             let router = Arc::new(router);
             router.spawn_health_monitor(shutdown_rx.clone());
+            state.search_db = Some(Arc::clone(&router));
+            if let Err(error) = sqlx::raw_sql(include_str!("db/migrations/0005_asset_search.sql"))
+                .execute(router.primary())
+                .await
+            {
+                tracing::error!(%error, "asset search schema initialization failed");
+                std::process::exit(1);
+            }
             if let Err(error) = sqlx::raw_sql(include_str!(
                 "db/migrations/0004_tenant_rate_limits.sql"
             ))

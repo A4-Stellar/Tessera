@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // Client is the primary thread-safe entry point for interacting with the Tessera REST API.
@@ -43,6 +46,15 @@ func NewClient(opts ...Option) (*Client, error) {
 		httpClient = &http.Client{
 			Timeout: cfg.Timeout,
 		}
+	}
+	if cfg.ETagCache {
+		clientCopy := *httpClient
+		transport := clientCopy.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		clientCopy.Transport = newETagCacheTransport(transport)
+		httpClient = &clientCopy
 	}
 
 	return &Client{
@@ -108,6 +120,7 @@ func (c *Client) executeRequest(ctx context.Context, method, endpoint string, qu
 		for k, v := range c.config.CustomHeaders {
 			req.Header.Set(k, v)
 		}
+		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {

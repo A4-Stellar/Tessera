@@ -11,10 +11,6 @@ pub mod holders;
 pub mod portfolio;
 pub mod privacy;
 pub mod proofs;
-#[expect(
-    dead_code,
-    reason = "The search placeholder is not part of the active API router."
-)]
 pub mod search;
 pub mod security;
 pub mod sep24;
@@ -148,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(events::list))
         .route("/rsocket", get(crate::rsocket::handler))
         .route("/assets", get(assets::list))
+        .route("/search", get(search::search_handler))
         .route("/assets/:id", get(assets::detail))
         .route("/assets/:id/events", get(assets::events))
         .route("/assets/:id/metrics/analytics", get(assets::analytics))
@@ -352,6 +349,18 @@ async fn track_request_metrics(req: Request<Body>, next: Next) -> Response {
 /// derived from `last_indexed_ledger`: two requests against the same indexed
 /// ledger are guaranteed to have identical bodies.
 async fn cache_headers(State(state): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    if req.uri().path() == "/v1/search" {
+        let mut response = next.run(req).await;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("X-Tenant-ID"),
+        );
+        return response;
+    }
     let ledger = state.last_indexed_ledger();
     let etag = format!("\"ledger-{ledger}\"");
 
@@ -396,6 +405,7 @@ async fn index() -> Json<serde_json::Value> {
             "GET /v1/stats",
             "GET /v1/events",
             "GET /v1/assets",
+            "GET /v1/search",
             "GET /v1/assets/:id",
             "POST /v1/assets/:id/proofs/verify",
             "GET /v1/assets/:id/events",

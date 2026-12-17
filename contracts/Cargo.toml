@@ -15,6 +15,7 @@ members = [
     "confidential-token",
     "index-token",
     "state-channel",
+    "nft-deed",
     "settlement",
     "governance",
     "flash-loan",
