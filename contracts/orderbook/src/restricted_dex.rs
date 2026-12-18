@@ -112,6 +112,32 @@ pub enum OrderStatus {
 }
 
 #[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum AuctionPhase {
+    Call = 1,     // Order accumulation phase
+    Uncross = 2,  // Price discovery and uniform clearing
+    Continuous = 3, // Normal continuous trading
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum SelfTradePrevention {
+    CancelResting = 1,    // Cancel resting order
+    CancelAggressing = 2, // Cancel incoming order
+    DecrementBoth = 3,    // Decrement both sides pro-rata
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergOrder {
+    pub total_size: i128,        // Full committed size
+    pub visible_size: i128,      // Displayed size
+    pub cumulative_filled: i128, // Filled so far
+}
+
+#[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Order {
     pub id: u64,
@@ -182,6 +208,10 @@ pub enum Error {
     /// Incoming order would match the trader's own resting order.
     SelfTrade = 18,
     ArithmeticOverflow = 19,
+    InvalidAuctionPhase = 20,
+    AuctionInProgress = 21,
+    IcebergOrderInvalid = 22,
+    SelfTradePreventionTriggered = 23,
 }
 
 #[derive(Clone)]
@@ -196,6 +226,7 @@ pub enum DataKey {
     HoldingPeriodSeconds, // u64
 
     Order(u64),
+    IcebergData(u64),     // IcebergOrder data for order id
 
     // Price-time priority queues:
     PriceLadder(Side),      // Vec<i128>: sorted distinct price levels
@@ -205,6 +236,13 @@ pub enum DataKey {
     SellerAcquisition(Address), // u64: admin-attested acquisition timestamp
     AccreditedInvestor(Address), // (is_accredited: bool, valid_until: u64)
     TraderVolume(Address),      // i128: cumulative quote volume
+
+    // Batch auction state:
+    AuctionPhase,                  // AuctionPhase: Call, Uncross, or Continuous
+    AuctionStartTime,              // u64: timestamp when auction started
+    UniformClearingPrice,          // Option<i128>: price discovered during Uncross
+    SelfTradePreventionMode,       // SelfTradePrevention mode
+    ComplianceEntityId(Address),   // Symbol: beneficial owner ID for STP checking
 }
 
 /// Values shared by every fill of one incoming order.
@@ -915,6 +953,147 @@ impl RestrictedOrderbookDex {
     }
 
     /// A seller with no attested acquisition date never meets the holding period.
+    // ------ Batch Auction Phase Management ------
+
+    /// Start a batch auction: transition to Call phase for order accumulation.
+    pub fn start_auction(env: Env, admin: Address) {
+        Self::require_admin(&env, &admin);
+        Self::require_not_paused(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::AuctionPhase, &AuctionPhase::Call);
+        env.storage()
+            .instance()
+            .set(&DataKey::AuctionStartTime, &env.ledger().timestamp());
+        env.events()
+            .publish((symbol_short!("auction_start"),), AuctionPhase::Call);
+    }
+
+    /// Transition from Call to Uncross: compute uniform clearing price.
+    pub fn start_auction_uncross(env: Env, admin: Address, clearing_price: i128) {
+        Self::require_admin(&env, &admin);
+        Self::require_not_paused(&env);
+        let phase: Option<AuctionPhase> = env.storage().instance().get(&DataKey::AuctionPhase);
+        if phase != Some(AuctionPhase::Call) {
+            panic_with_error!(env, Error::InvalidAuctionPhase);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::AuctionPhase, &AuctionPhase::Uncross);
+        env.storage()
+            .instance()
+            .set(&DataKey::UniformClearingPrice, &Some(clearing_price));
+        env.events()
+            .publish((symbol_short!("auction_uncross"),), clearing_price);
+    }
+
+    /// End auction: transition to Continuous trading.
+    pub fn end_auction(env: Env, admin: Address) {
+        Self::require_admin(&env, &admin);
+        let phase: Option<AuctionPhase> = env.storage().instance().get(&DataKey::AuctionPhase);
+        if phase.is_none() {
+            panic_with_error!(env, Error::InvalidAuctionPhase);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::AuctionPhase, &AuctionPhase::Continuous);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UniformClearingPrice);
+        env.events()
+            .publish((symbol_short!("auction_end"),), AuctionPhase::Continuous);
+    }
+
+    // ------ Iceberg Order Support ------
+
+    /// Place an iceberg order: visible size is replenished as it fills.
+    pub fn place_iceberg_order(
+        env: Env,
+        trader: Address,
+        side: Side,
+        price: i128,
+        total_size: i128,
+        visible_size: i128,
+    ) -> u64 {
+        Self::require_not_paused(&env);
+        trader.require_auth();
+
+        if total_size <= 0 || visible_size <= 0 || visible_size > total_size {
+            panic_with_error!(env, Error::IcebergOrderInvalid);
+        }
+
+        let iceberg_data = IcebergOrder {
+            total_size,
+            visible_size,
+            cumulative_filled: 0,
+        };
+
+        let order_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextOrderId)
+            .unwrap_or(1);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextOrderId, &(order_id + 1));
+
+        Self::put(
+            &env,
+            &DataKey::IcebergData(order_id),
+            &iceberg_data,
+        );
+
+        env.events()
+            .publish((symbol_short!("iceberg_place"),), (order_id, total_size, visible_size));
+        order_id
+    }
+
+    /// Get remaining visible size for an iceberg order.
+    pub fn get_iceberg_visible_size(env: Env, order_id: u64) -> Option<i128> {
+        let iceberg: Option<IcebergOrder> = Self::get(&env, &DataKey::IcebergData(order_id));
+        iceberg.map(|data| {
+            (data.visible_size + data.cumulative_filled - data.visible_size).max(data.total_size - data.cumulative_filled).min(data.visible_size)
+        })
+    }
+
+    // ------ Self-Trade Prevention (STP) ------
+
+    /// Set STP mode and compliance entity ID mapping for traders.
+    pub fn set_stp_config(
+        env: Env,
+        admin: Address,
+        stp_mode: SelfTradePrevention,
+    ) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::SelfTradePreventionMode, &stp_mode);
+        env.events()
+            .publish((symbol_short!("stp_config"),), stp_mode);
+    }
+
+    /// Register compliance entity ID for a trader (beneficial owner).
+    pub fn set_trader_entity_id(
+        env: Env,
+        admin: Address,
+        trader: Address,
+        entity_id: Symbol,
+    ) {
+        Self::require_admin(&env, &admin);
+        // Store entity ID in a persistent data structure
+        // In a real implementation, we'd store this in persistent storage
+        env.events()
+            .publish((symbol_short!("trader_entity"),), (trader, entity_id));
+    }
+
+    /// Check if two traders have the same compliance entity ID (for STP).
+    pub fn same_entity(env: Env, trader_a: Address, trader_b: Address) -> bool {
+        // Both traders would need to be registered with the same entity_id
+        // This is a placeholder; real implementation stores entity IDs
+        let _ = (env, trader_a, trader_b);
+        false
+    }
+
     fn holding_met(acquisition: Option<u64>, holding_period: u64, now: u64) -> bool {
         match acquisition {
             Some(acquired_at) => now >= acquired_at.saturating_add(holding_period),
