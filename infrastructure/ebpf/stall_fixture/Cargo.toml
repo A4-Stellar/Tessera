@@ -1,0 +1,17 @@
+# Test target for tokio_stall_profiler.py (issue #96). Not part of any
+# workspace; built by test_tokio_stall_profiler.py with frame pointers.
+[package]
+name = "stall_fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1
+strip = false
+
+[workspace]
