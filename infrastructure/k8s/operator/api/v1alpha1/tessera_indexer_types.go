@@ -43,6 +43,23 @@ type AutoScalingSpec struct {
 	ScaleDownCooldownSeconds int32 `json:"scaleDownCooldownSeconds"`
 }
 
+// CanaryRolloutSpec configures progressive (Argo Rollouts) delivery of indexer
+// image and contract-config changes, gated by AnalysisTemplate checks.
+type CanaryRolloutSpec struct {
+	// Enabled switches the indexer from a plain Deployment image update to a
+	// canary Rollout with analysis between steps.
+	Enabled bool `json:"enabled"`
+	// Steps are the canary traffic weights in percent, e.g. [10, 50, 100].
+	// Defaults to [25, 100].
+	Steps []int32 `json:"steps,omitempty"`
+	// AnalysisTemplates are run at every step. Defaults to the chart's
+	// "<name>-p99-duration" template (analysis-templates.yaml).
+	AnalysisTemplates []string `json:"analysisTemplates,omitempty"`
+	// P99LatencyThresholdSeconds is the rwa_http_request_duration_seconds p99
+	// above which a step fails and the rollout is rolled back. Defaults to 1.5.
+	P99LatencyThresholdSeconds float64 `json:"p99LatencyThresholdSeconds,omitempty"`
+}
+
 // TesseraIndexerSpec defines the desired state of TesseraIndexer.
 type TesseraIndexerSpec struct {
 	// Replicas is the desired number of indexer instances.
@@ -61,6 +78,15 @@ type TesseraIndexerSpec struct {
 	DatabaseMigration DatabaseMigrationSpec `json:"databaseMigration"`
 	// AutoScaling manages dynamic replica adjustment.
 	AutoScaling AutoScalingSpec `json:"autoScaling"`
+	// RegistryContractID is the Soroban asset registry contract the operator
+	// watches. A change of its WASM hash (a contract upgrade) regenerates the
+	// indexer ConfigMap and starts a rollout.
+	RegistryContractID string `json:"registryContractId,omitempty"`
+	// AutoDiscoverAssets indexes every asset the registry lists, written to
+	// the indexer ConfigMap as DISCOVERED_ASSETS.
+	AutoDiscoverAssets bool `json:"autoDiscoverAssets,omitempty"`
+	// CanaryRollout configures progressive delivery with automatic rollback.
+	CanaryRollout CanaryRolloutSpec `json:"canaryRollout,omitempty"`
 }
 
 // IndexerPhase denotes the current lifecycle state of the indexer cluster.
@@ -73,7 +99,39 @@ const (
 	PhaseRunning   IndexerPhase = "Running"
 	PhaseScaling   IndexerPhase = "Scaling"
 	PhaseFailed    IndexerPhase = "Failed"
+	// PhaseRollingOut means a canary rollout is progressing through its steps.
+	PhaseRollingOut IndexerPhase = "RollingOut"
+	// PhaseRolledBack means the last canary failed analysis and was aborted.
+	PhaseRolledBack IndexerPhase = "RolledBack"
+	// PhaseTerminating means the CR is being deleted and owned storage torn down.
+	PhaseTerminating IndexerPhase = "Terminating"
 )
+
+// RolloutPhase is the state of the current canary rollout.
+type RolloutPhase string
+
+const (
+	RolloutProgressing RolloutPhase = "Progressing"
+	RolloutHealthy     RolloutPhase = "Healthy"
+	RolloutRolledBack  RolloutPhase = "RolledBack"
+)
+
+// RolloutStatus tracks canary progress. A revision is "<image>@<config hash>".
+type RolloutStatus struct {
+	Phase RolloutPhase `json:"phase,omitempty"`
+	// StableRevision is the last revision that passed every step.
+	StableRevision string `json:"stableRevision,omitempty"`
+	// CanaryRevision is the revision being rolled out (or last rolled back).
+	CanaryRevision string `json:"canaryRevision,omitempty"`
+	// Step is the index into spec.canaryRollout.steps.
+	Step int32 `json:"step"`
+	// CanaryWeight is the traffic percentage at the current step.
+	CanaryWeight int32 `json:"canaryWeight"`
+	// AnalysisRun is the AnalysisRun gating the current step.
+	AnalysisRun string `json:"analysisRun,omitempty"`
+	// RollbackReason explains the last rollback.
+	RollbackReason string `json:"rollbackReason,omitempty"`
+}
 
 // TesseraIndexerStatus defines the observed state of TesseraIndexer.
 type TesseraIndexerStatus struct {
@@ -86,6 +144,17 @@ type TesseraIndexerStatus struct {
 	LastMigrationTime          *time.Time   `json:"lastMigrationTime,omitempty"`
 	LastScaleTime              *time.Time   `json:"lastScaleTime,omitempty"`
 	Conditions                 []Condition  `json:"conditions,omitempty"`
+	// ObservedRegistryWasmHash is the registry contract WASM hash the current
+	// ConfigMap was generated from.
+	ObservedRegistryWasmHash string `json:"observedRegistryWasmHash,omitempty"`
+	// ObservedRegistryLedger is the ledger the registry state was read at.
+	ObservedRegistryLedger uint32 `json:"observedRegistryLedger,omitempty"`
+	// DiscoveredAssets are the registry's assets when autoDiscoverAssets is set.
+	DiscoveredAssets []string `json:"discoveredAssets,omitempty"`
+	// ConfigHash is the hash of the desired indexer ConfigMap data.
+	ConfigHash string `json:"configHash,omitempty"`
+	// Rollout is the canary rollout state.
+	Rollout RolloutStatus `json:"rollout,omitempty"`
 }
 
 // TesseraIndexer is the Schema for the tesseraindexers API.
@@ -106,4 +175,8 @@ type ObjectMeta struct {
 	Namespace   string            `json:"namespace"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
+	// Finalizers block deletion until the operator has cleaned up.
+	Finalizers []string `json:"finalizers,omitempty"`
+	// DeletionTimestamp is set by the API server when deletion is requested.
+	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty"`
 }

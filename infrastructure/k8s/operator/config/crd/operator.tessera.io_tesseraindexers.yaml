@@ -76,6 +76,34 @@ spec:
                       type: integer
                     scaleDownCooldownSeconds:
                       type: integer
+                registryContractId:
+                  type: string
+                  description: Soroban asset registry contract watched for upgrades.
+                  pattern: "^C[A-Z2-7]{55}$"
+                autoDiscoverAssets:
+                  type: boolean
+                  description: Index every asset the registry lists (DISCOVERED_ASSETS).
+                canaryRollout:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                    steps:
+                      type: array
+                      description: Canary traffic weights in percent; defaults to [25, 100].
+                      items:
+                        type: integer
+                        minimum: 1
+                        maximum: 100
+                    analysisTemplates:
+                      type: array
+                      description: AnalysisTemplates run at every step; defaults to <name>-p99-duration.
+                      items:
+                        type: string
+                    p99LatencyThresholdSeconds:
+                      type: number
+                      description: rwa_http_request_duration_seconds p99 that fails a step (default 1.5).
+                      minimum: 0
             status:
               type: object
               properties:
@@ -91,3 +119,31 @@ spec:
                   type: integer
                 lastMigrationHash:
                   type: string
+                observedRegistryWasmHash:
+                  type: string
+                observedRegistryLedger:
+                  type: integer
+                discoveredAssets:
+                  type: array
+                  items:
+                    type: string
+                configHash:
+                  type: string
+                rollout:
+                  type: object
+                  properties:
+                    phase:
+                      type: string
+                      enum: ["Progressing", "Healthy", "RolledBack"]
+                    stableRevision:
+                      type: string
+                    canaryRevision:
+                      type: string
+                    step:
+                      type: integer
+                    canaryWeight:
+                      type: integer
+                    analysisRun:
+                      type: string
+                    rollbackReason:
+                      type: string
