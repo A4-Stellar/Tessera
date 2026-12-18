@@ -49,6 +49,59 @@ export interface FlashLoanSetFeeBpsArgs {
   fee_bps: number;
 }
 
+/** Configure the utilization risk-premium curve. `kink_utilization_bps` must be below `10_000` and `max_premium_bps` at most `10_000`. */
+export interface FlashLoanSetFeeCurveArgs {
+  /** Soroban type: `Address` */
+  admin: string;
+  /** Soroban type: `u32` */
+  kink_utilization_bps: number;
+  /** Soroban type: `u32` */
+  max_premium_bps: number;
+}
+
+/** Current utilization risk-premium curve. */
+export type FlashLoanFeeCurveArgs = Record<string, never>;
+
+/** Bind `token` to its own compliance contract. Loans of `token` then check the receiver against that contract instead of the engine-wide one. */
+export interface FlashLoanSetTokenComplianceArgs {
+  /** Soroban type: `Address` */
+  admin: string;
+  /** Soroban type: `Address` */
+  token: string;
+  /** Soroban type: `Address` */
+  compliance: string;
+}
+
+/** Remove a per-token compliance binding (falls back to the engine-wide one). */
+export interface FlashLoanClearTokenComplianceArgs {
+  /** Soroban type: `Address` */
+  admin: string;
+  /** Soroban type: `Address` */
+  token: string;
+}
+
+/** Compliance contract that gates loans of `token`. */
+export interface FlashLoanTokenComplianceArgs {
+  /** Soroban type: `Address` */
+  token: string;
+}
+
+/** Utilization risk premium in bps for a loan drawing `utilization_bps` of an asset's vault liquidity. */
+export interface FlashLoanUtilizationPremiumBpsArgs {
+  /** Soroban type: `u32` */
+  utilization_bps: number;
+}
+
+/** Quote the fee for `borrower` drawing `amount` of `token_address` from the engine's current liquidity. */
+export interface FlashLoanQuoteFeeArgs {
+  /** Soroban type: `Address` */
+  borrower: string;
+  /** Soroban type: `Address` */
+  token_address: string;
+  /** Soroban type: `i128` */
+  amount: BigIntInput;
+}
+
 /** Determine dynamic fee basis points for a borrower address based on fee tiers: - Whitelisted liquidator: 0 bps (0.00%) - Governance token holder: 5 bps (0.05%) - Standard: base fee (default 9 bps = 0.09%) */
 export interface FlashLoanGetBorrowerFeeBpsArgs {
   /** Soroban type: `Address` */
@@ -63,6 +116,18 @@ export interface FlashLoanFlashLoanArgs {
   token_address: string;
   /** Soroban type: `i128` */
   amount: BigIntInput;
+  /** Soroban type: `Bytes` */
+  data: BytesInput;
+}
+
+/** Atomic multi-asset flash loan: disburse `amounts[i]` of `assets[i]` to `receiver_contract`, invoke `on_flash_loan_batch` once, then require every asset to be repaid with its premium. Any failure (compliance, liquidity, partial repayment, reentrancy) reverts the whole batch. Returns the fee charged for each asset, in input order. */
+export interface FlashLoanFlashLoanBatchArgs {
+  /** Soroban type: `Vec<Address>` */
+  assets: Array<string>;
+  /** Soroban type: `Vec<i128>` */
+  amounts: Array<BigIntInput>;
+  /** Soroban type: `Address` */
+  receiver_contract: string;
   /** Soroban type: `Bytes` */
   data: BytesInput;
 }
@@ -170,6 +235,20 @@ export interface FlashLoanOnFlashLoanArgs {
   data: BytesInput;
 }
 
+/** Invokes `on_flash_loan_batch` on flash-loan. */
+export interface FlashLoanOnFlashLoanBatchArgs {
+  /** Soroban type: `Address` */
+  _initiator: string;
+  /** Soroban type: `Vec<Address>` */
+  assets: Array<string>;
+  /** Soroban type: `Vec<i128>` */
+  amounts: Array<BigIntInput>;
+  /** Soroban type: `Vec<i128>` */
+  fees: Array<BigIntInput>;
+  /** Soroban type: `Bytes` */
+  data: BytesInput;
+}
+
 /** Invokes `swap` on flash-loan. */
 export interface FlashLoanSwapArgs {
   /** Soroban type: `Address` */
@@ -197,8 +276,16 @@ export interface FlashLoanMethods {
   set_governance_token: { args: FlashLoanSetGovernanceTokenArgs; returns: void };
   set_liquidator_whitelist: { args: FlashLoanSetLiquidatorWhitelistArgs; returns: void };
   set_fee_bps: { args: FlashLoanSetFeeBpsArgs; returns: void };
+  set_fee_curve: { args: FlashLoanSetFeeCurveArgs; returns: void };
+  fee_curve: { args: FlashLoanFeeCurveArgs; returns: unknown };
+  set_token_compliance: { args: FlashLoanSetTokenComplianceArgs; returns: void };
+  clear_token_compliance: { args: FlashLoanClearTokenComplianceArgs; returns: void };
+  token_compliance: { args: FlashLoanTokenComplianceArgs; returns: string };
+  utilization_premium_bps: { args: FlashLoanUtilizationPremiumBpsArgs; returns: number };
+  quote_fee: { args: FlashLoanQuoteFeeArgs; returns: unknown };
   get_borrower_fee_bps: { args: FlashLoanGetBorrowerFeeBpsArgs; returns: number };
   flash_loan: { args: FlashLoanFlashLoanArgs; returns: DecimalString };
+  flash_loan_batch: { args: FlashLoanFlashLoanBatchArgs; returns: Array<DecimalString> };
   flash_loan_multi_hop_arbitrage: { args: FlashLoanFlashLoanMultiHopArbitrageArgs; returns: DecimalString };
   calculate_fee_with_bps: { args: FlashLoanCalculateFeeWithBpsArgs; returns: DecimalString };
   calculate_fee: { args: FlashLoanCalculateFeeArgs; returns: DecimalString };
@@ -211,6 +298,7 @@ export interface FlashLoanMethods {
   is_allowed: { args: FlashLoanIsAllowedArgs; returns: boolean };
   set_mode: { args: FlashLoanSetModeArgs; returns: void };
   on_flash_loan: { args: FlashLoanOnFlashLoanArgs; returns: void };
+  on_flash_loan_batch: { args: FlashLoanOnFlashLoanBatchArgs; returns: void };
   swap: { args: FlashLoanSwapArgs; returns: DecimalString };
   get_price: { args: FlashLoanGetPriceArgs; returns: DecimalString };
 }
@@ -222,8 +310,16 @@ export const FLASH_LOAN_METHODS: { readonly [M in keyof FlashLoanMethods]: Metho
   set_governance_token: { inputs: [{ name: "admin", type: "Address" }, { name: "gov_token", type: "Address" }], output: "()" },
   set_liquidator_whitelist: { inputs: [{ name: "admin", type: "Address" }, { name: "liquidator", type: "Address" }, { name: "allowed", type: "bool" }], output: "()" },
   set_fee_bps: { inputs: [{ name: "admin", type: "Address" }, { name: "fee_bps", type: "u32" }], output: "()" },
+  set_fee_curve: { inputs: [{ name: "admin", type: "Address" }, { name: "kink_utilization_bps", type: "u32" }, { name: "max_premium_bps", type: "u32" }], output: "()" },
+  fee_curve: { inputs: [], output: "UtilizationFeeCurve" },
+  set_token_compliance: { inputs: [{ name: "admin", type: "Address" }, { name: "token", type: "Address" }, { name: "compliance", type: "Address" }], output: "()" },
+  clear_token_compliance: { inputs: [{ name: "admin", type: "Address" }, { name: "token", type: "Address" }], output: "()" },
+  token_compliance: { inputs: [{ name: "token", type: "Address" }], output: "Address" },
+  utilization_premium_bps: { inputs: [{ name: "utilization_bps", type: "u32" }], output: "u32" },
+  quote_fee: { inputs: [{ name: "borrower", type: "Address" }, { name: "token_address", type: "Address" }, { name: "amount", type: "i128" }], output: "FeeQuote" },
   get_borrower_fee_bps: { inputs: [{ name: "borrower", type: "Address" }], output: "u32" },
   flash_loan: { inputs: [{ name: "receiver_contract", type: "Address" }, { name: "token_address", type: "Address" }, { name: "amount", type: "i128" }, { name: "data", type: "Bytes" }], output: "i128" },
+  flash_loan_batch: { inputs: [{ name: "assets", type: "Vec<Address>" }, { name: "amounts", type: "Vec<i128>" }, { name: "receiver_contract", type: "Address" }, { name: "data", type: "Bytes" }], output: "Vec<i128>" },
   flash_loan_multi_hop_arbitrage: { inputs: [{ name: "borrower", type: "Address" }, { name: "asset_a", type: "Address" }, { name: "asset_b", type: "Address" }, { name: "asset_c", type: "Address" }, { name: "amm_pool_ab", type: "Address" }, { name: "amm_pool_bc", type: "Address" }, { name: "oracle", type: "Address" }, { name: "amount_a", type: "i128" }, { name: "min_amount_c", type: "i128" }], output: "i128" },
   calculate_fee_with_bps: { inputs: [{ name: "amount", type: "i128" }, { name: "fee_bps", type: "u32" }], output: "i128" },
   calculate_fee: { inputs: [{ name: "amount", type: "i128" }], output: "i128" },
@@ -236,6 +332,7 @@ export const FLASH_LOAN_METHODS: { readonly [M in keyof FlashLoanMethods]: Metho
   is_allowed: { inputs: [{ name: "address", type: "Address" }], output: "bool" },
   set_mode: { inputs: [{ name: "mode", type: "ReceiverMode" }], output: "()" },
   on_flash_loan: { inputs: [{ name: "_initiator", type: "Address" }, { name: "token_address", type: "Address" }, { name: "amount", type: "i128" }, { name: "fee", type: "i128" }, { name: "data", type: "Bytes" }], output: "()" },
+  on_flash_loan_batch: { inputs: [{ name: "_initiator", type: "Address" }, { name: "assets", type: "Vec<Address>" }, { name: "amounts", type: "Vec<i128>" }, { name: "fees", type: "Vec<i128>" }, { name: "data", type: "Bytes" }], output: "()" },
   swap: { inputs: [{ name: "_to", type: "Address" }, { name: "_zero_for_one", type: "bool" }, { name: "amount_specified", type: "i128" }, { name: "_sqrt_price_limit", type: "u128" }, { name: "_max_ticks_crossed", type: "u32" }], output: "i128" },
   get_price: { inputs: [{ name: "_asset", type: "Address" }], output: "i128" },
 };

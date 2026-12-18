@@ -1,7 +1,7 @@
 {
   "contract": "flash-loan",
-  "moduleDoc": "Cross-Asset Flash Loan Verification Engine for Compliance-Gated Tokens.\r\n\nEnables uncollateralized single-transaction flash loans for tokenized RWAs\r\nwhile enforcing:\r\n1. **Dual-Step Compliance Verification**: Verifies that `receiver_contract`\r\n   satisfies the on-chain compliance allowlist (`is_allowed`) BOTH prior to\r\n   loan disbursement and upon callback return (preventing mid-loan\r\n   compliance revocation or unauthorized flash receiver state transitions).\r\n2. **Reentrancy Protection**: Enforces a strict non-reentrant execution lock\r\n   covering all cross-contract call sites so nested calls cannot manipulate balances.\r\n3. **Atomic Payback + Premium Fee Enforcement**: Verifies that the vault's\r\n   token balance after `on_flash_loan` is at least `pre_balance + fee`\r\n   (default `9` bps = `0.09%`), reverting the entire Soroban transaction\r\n   frame if principal + premium are not repaid in full.\r\n4. **Multi-Hop Atomic Swaps**: Arbitrage path allowing borrowing asset A,\r\n   routing A -> B -> C across two AMM pools, repaying in asset C, with oracle\r\n   spot price verification ensuring non-negative net value after slippage.\r\n5. **Fee Tier System & Redistribution**: 0.09% base fee, 0.05% for governance\r\n   token holders, 0% waived for whitelisted liquidators. Fees are distributed:\r\n   60% LP reserve, 30% governance treasury, 10% protocol insurance.",
-  "generated_at": "2026-11-23T12:28:43.001Z",
+  "moduleDoc": "Cross-Asset Flash Loan Verification Engine for Compliance-Gated Tokens.\n\nEnables uncollateralized single-transaction flash loans for tokenized RWAs\nwhile enforcing:\n1. **Dual-Step Compliance Verification**: Verifies that `receiver_contract`\n   satisfies the on-chain compliance allowlist (`is_allowed`) BOTH prior to\n   loan disbursement and upon callback return (preventing mid-loan\n   compliance revocation or unauthorized flash receiver state transitions).\n2. **Reentrancy Protection**: Enforces a strict non-reentrant execution lock\n   covering all cross-contract call sites so nested calls cannot manipulate balances.\n3. **Atomic Payback + Premium Fee Enforcement**: Verifies that the vault's\n   token balance after `on_flash_loan` is at least `pre_balance + fee`\n   (default `9` bps = `0.09%`), reverting the entire Soroban transaction\n   frame if principal + premium are not repaid in full.\n4. **Multi-Hop Atomic Swaps**: Arbitrage path allowing borrowing asset A,\n   routing A -> B -> C across two AMM pools, repaying in asset C, with oracle\n   spot price verification ensuring non-negative net value after slippage.\n5. **Fee Tier System & Redistribution**: 0.09% base fee, 0.05% for governance\n   token holders, 0% waived for whitelisted liquidators. Fees are distributed:\n   60% LP reserve, 30% governance treasury, 10% protocol insurance.\n6. **Multi-Borrower Batch Flash Loans**: `flash_loan_batch` disburses several\n   distinct assets in one atomic frame. The receiver is checked against the\n   compliance contract of *every* borrowed token both before disbursement\n   and after the `on_flash_loan_batch` callback, and each asset must be\n   repaid with its premium or the whole batch reverts.\n7. **Risk-Adjusted Utilization Fee Curve**: once a loan would draw more than\n   the configured kink share of an asset's vault liquidity, a linear risk\n   premium is added on top of the borrower's tier fee, rising to\n   `max_premium_bps` at 100% utilization. This prices the loss of LP\n   redemption liquidity into the loan.\n8. **Telemetry**: every loan leg emits a `FlashArbitrageTelemetry` event with\n   the pattern (`single`, `batch`, `multi_hop`), utilization and fee\n   breakdown, for flash-loan pattern tracking by the indexer.",
+  "generated_at": "2026-12-18T17:12:52.594Z",
   "methods": [
     {
       "name": "initialize",
@@ -87,6 +87,106 @@
       "output": "()"
     },
     {
+      "name": "set_fee_curve",
+      "doc": "Configure the utilization risk-premium curve. `kink_utilization_bps` must be below `10_000` and `max_premium_bps` at most `10_000`.",
+      "inputs": [
+        {
+          "name": "admin",
+          "type": "Address"
+        },
+        {
+          "name": "kink_utilization_bps",
+          "type": "u32"
+        },
+        {
+          "name": "max_premium_bps",
+          "type": "u32"
+        }
+      ],
+      "output": "()"
+    },
+    {
+      "name": "fee_curve",
+      "doc": "Current utilization risk-premium curve.",
+      "inputs": [],
+      "output": "UtilizationFeeCurve"
+    },
+    {
+      "name": "set_token_compliance",
+      "doc": "Bind `token` to its own compliance contract. Loans of `token` then check the receiver against that contract instead of the engine-wide one.",
+      "inputs": [
+        {
+          "name": "admin",
+          "type": "Address"
+        },
+        {
+          "name": "token",
+          "type": "Address"
+        },
+        {
+          "name": "compliance",
+          "type": "Address"
+        }
+      ],
+      "output": "()"
+    },
+    {
+      "name": "clear_token_compliance",
+      "doc": "Remove a per-token compliance binding (falls back to the engine-wide one).",
+      "inputs": [
+        {
+          "name": "admin",
+          "type": "Address"
+        },
+        {
+          "name": "token",
+          "type": "Address"
+        }
+      ],
+      "output": "()"
+    },
+    {
+      "name": "token_compliance",
+      "doc": "Compliance contract that gates loans of `token`.",
+      "inputs": [
+        {
+          "name": "token",
+          "type": "Address"
+        }
+      ],
+      "output": "Address"
+    },
+    {
+      "name": "utilization_premium_bps",
+      "doc": "Utilization risk premium in bps for a loan drawing `utilization_bps` of an asset's vault liquidity.",
+      "inputs": [
+        {
+          "name": "utilization_bps",
+          "type": "u32"
+        }
+      ],
+      "output": "u32"
+    },
+    {
+      "name": "quote_fee",
+      "doc": "Quote the fee for `borrower` drawing `amount` of `token_address` from the engine's current liquidity.",
+      "inputs": [
+        {
+          "name": "borrower",
+          "type": "Address"
+        },
+        {
+          "name": "token_address",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "output": "FeeQuote"
+    },
+    {
       "name": "get_borrower_fee_bps",
       "doc": "Determine dynamic fee basis points for a borrower address based on fee tiers: - Whitelisted liquidator: 0 bps (0.00%) - Governance token holder: 5 bps (0.05%) - Standard: base fee (default 9 bps = 0.09%)",
       "inputs": [
@@ -119,6 +219,29 @@
         }
       ],
       "output": "i128"
+    },
+    {
+      "name": "flash_loan_batch",
+      "doc": "Atomic multi-asset flash loan: disburse `amounts[i]` of `assets[i]` to `receiver_contract`, invoke `on_flash_loan_batch` once, then require every asset to be repaid with its premium. Any failure (compliance, liquidity, partial repayment, reentrancy) reverts the whole batch.  Returns the fee charged for each asset, in input order.",
+      "inputs": [
+        {
+          "name": "assets",
+          "type": "Vec<Address>"
+        },
+        {
+          "name": "amounts",
+          "type": "Vec<i128>"
+        },
+        {
+          "name": "receiver_contract",
+          "type": "Address"
+        },
+        {
+          "name": "data",
+          "type": "Bytes"
+        }
+      ],
+      "output": "Vec<i128>"
     },
     {
       "name": "flash_loan_multi_hop_arbitrage",
@@ -307,6 +430,33 @@
         {
           "name": "fee",
           "type": "i128"
+        },
+        {
+          "name": "data",
+          "type": "Bytes"
+        }
+      ],
+      "output": "()"
+    },
+    {
+      "name": "on_flash_loan_batch",
+      "doc": "Invokes `on_flash_loan_batch` on flash-loan.",
+      "inputs": [
+        {
+          "name": "_initiator",
+          "type": "Address"
+        },
+        {
+          "name": "assets",
+          "type": "Vec<Address>"
+        },
+        {
+          "name": "amounts",
+          "type": "Vec<i128>"
+        },
+        {
+          "name": "fees",
+          "type": "Vec<i128>"
         },
         {
           "name": "data",
