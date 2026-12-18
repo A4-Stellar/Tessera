@@ -1,0 +1,52 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+    withJavadocJar()
+    withSourcesJar()
+}
+
+def springBootVersion = '3.3.3'
+
+dependencies {
+    api platform("org.springframework.boot:spring-boot-dependencies:${springBootVersion}")
+    api project(':tessera-java-sdk')
+    api 'org.springframework.boot:spring-boot-autoconfigure'
+    api 'io.micrometer:micrometer-core'
+    api 'io.github.resilience4j:resilience4j-micrometer:2.2.0'
+
+    testImplementation 'org.springframework.boot:spring-boot-test'
+    testImplementation 'org.assertj:assertj-core'
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs.addAll(['-Xlint:all,-classfile,-processing', '-Werror', '-parameters'])
+}
+
+// Strict Javadoc lint: every public type and member documented, warnings are errors.
+tasks.named('javadoc') {
+    options.addStringOption('Xdoclint:all', '-quiet')
+    options.addBooleanOption('Werror', true)
+}
+
+jar {
+    manifest {
+        attributes('Automatic-Module-Name': 'io.tessera.sdk.spring.boot')
+    }
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            artifactId = 'tessera-sdk-spring-boot-starter'
+        }
+    }
+}

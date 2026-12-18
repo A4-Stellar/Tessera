@@ -56,4 +56,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: tessera-java-sdk
-          path: sdk/java/target/*.jar
+          path: sdk/java/*/target/*.jar
