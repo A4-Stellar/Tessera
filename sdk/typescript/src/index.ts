@@ -2,6 +2,7 @@ import { fetchWithDeprecationWarning } from "./deprecation";
 
 export * from "./mmr";
 export * from "./contracts";
+export * as contractWrappers from "./generated/contracts";
 
 export class TesseraClient {
     constructor(private baseUrl: string) {}

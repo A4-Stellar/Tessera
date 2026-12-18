@@ -1,0 +1,41 @@
+{
+  "openapi": "docs/public/openapi.json",
+  "abiDir": "contracts/abi",
+  "wrapperOutDir": "sdk/typescript/src/generated/contracts",
+  "baseline": "scripts/sdk-codegen/baseline.json",
+  "endpointPrefix": "/v1/",
+  "sdks": {
+    "rust": {
+      "models": ["sdk/rust/src/models.rs"],
+      "clients": ["sdk/rust/src/client.rs"]
+    },
+    "go": {
+      "models": ["sdk/go/models.go"],
+      "clients": ["sdk/go/*.go"]
+    },
+    "python": {
+      "models": ["sdk/python/src/tessera_sdk/models.py"],
+      "clients": ["sdk/python/src/tessera_sdk/client.py"],
+      "implicitPrefix": "/v1"
+    },
+    "csharp": {
+      "models": ["sdk/csharp/src/Tessera.SDK/Models.cs"],
+      "clients": ["sdk/csharp/src/Tessera.SDK/*.cs"]
+    },
+    "java": {
+      "models": ["sdk/java/src/main/java/io/tessera/sdk/model/*.java"],
+      "clients": ["sdk/java/src/main/java/io/tessera/sdk/*.java"]
+    },
+    "typescript": {
+      "models": [],
+      "clients": ["sdk/typescript/src/index.ts"]
+    }
+  },
+  "modelAliases": {
+    "Event": { "java": "TesseraEvent", "csharp": "TesseraEvent" },
+    "Error": { "python": "ApiErrorBody", "csharp": "ApiErrorBody" }
+  },
+  "ignoreSchemas": ["ForensicsReplayQuery"],
+  "ignoreEndpoints": ["/v1/rsocket", "/v1/metrics"],
+  "wideIntegerExemptFields": []
+}
