@@ -1,0 +1,37 @@
+name: SDK Schema Drift
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/public/openapi.json'
+      - 'contracts/abi/**'
+      - 'sdk/**'
+      - 'scripts/sdk-schema-check.cjs'
+      - 'scripts/sdk-codegen/**'
+      - '.github/workflows/sdk-schema-drift.yml'
+  pull_request:
+    paths:
+      - 'docs/public/openapi.json'
+      - 'contracts/abi/**'
+      - 'sdk/**'
+      - 'scripts/sdk-schema-check.cjs'
+      - 'scripts/sdk-codegen/**'
+      - '.github/workflows/sdk-schema-drift.yml'
+  workflow_dispatch:
+
+jobs:
+  schema-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Unit tests for the codegen pipeline
+        run: node --test scripts/sdk-codegen/__tests__/
+
+      - name: Diff OpenAPI + contract ABIs against SDK models and check generated wrappers
+        run: node scripts/sdk-schema-check.cjs --summary "$GITHUB_STEP_SUMMARY"
