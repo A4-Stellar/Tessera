@@ -1,4 +1,4 @@
-//! # Storage Schema Registry (Issue #449 / #66)
+//! # Storage Schema Registry (Issue #449 / #66 / #550)
 //!
 //! Enforces storage schema versioning and backwards compatibility across
 //! Soroban contract upgrades in the Tessera RWA platform.
@@ -9,6 +9,11 @@
 //! - **Version Monotonicity**: Schema versions must increment monotonically ($N+1 > N$).
 //! - **Backward Compatibility**: All records written under schema version $N$ must
 //!   remain valid and readable by schema version $N+1$.
+//!
+//! ## Migration Guards (Issue #550)
+//! Storage schema versions are verified at upgrade boundaries via idempotent
+//! migration guards that check pre-upgrade invariants before advancing the
+//! active schema version. This prevents silent storage corruption.
 
 #![no_std]
 
@@ -68,6 +73,26 @@ impl StorageSchemaRegistry {
             .get::<_, StorageSchemaRecord>(&key)
             .map(|r| r.version)
             .unwrap_or(1)
+    }
+
+    /// Idempotent migration guard: verifies pre-upgrade invariants before advancing schema.
+    /// Used during contract upgrades to ensure no storage corruption occurs.
+    pub fn migrate_with_guard(
+        env: &Env,
+        contract_name: Symbol,
+        target_version: u32,
+        target_fingerprint: u64,
+        validate_fn: &dyn Fn(&Env) -> Result<(), SchemaCompatibilityError>,
+    ) -> Result<StorageSchemaRecord, SchemaCompatibilityError> {
+        let current_version = Self::get_schema_version(env, &contract_name);
+
+        if target_version <= current_version {
+            return Err(SchemaCompatibilityError::VersionRegression);
+        }
+
+        validate_fn(env)?;
+
+        Self::register_or_upgrade(env, contract_name, target_version, target_fingerprint)
     }
 
     /// Register or upgrade the storage schema for `contract_name`.

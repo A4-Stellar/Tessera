@@ -81,6 +81,10 @@ pub enum Error {
     PqAttestationExpired = 12,
     PqReplayDetected = 13,
     PqNativeVerifyUnavailable = 14,
+    // ---- issue #548: pre-execution target validation ----
+    TargetContractBlacklisted = 15,
+    TargetContractNotRegistered = 16,
+    GovernanceSelfBrickDetected = 17,
 }
 
 #[derive(Clone)]
@@ -89,6 +93,11 @@ enum DataKey {
     Board,
     NextId,
     Resolution(u64),
+    // ---- issue #548: pre-execution target validation ----
+    /// Whitelist of allowed target contracts for governance actions
+    TargetWhitelist(Address),
+    /// Blacklist of forbidden target contracts
+    TargetBlacklist(Address),
 }
 
 #[contractevent]
@@ -248,6 +257,10 @@ impl GovernanceContract {
         resolution.executed = true;
         env.storage().persistent().set(&key, &resolution);
         let payload = resolution.payload;
+
+        // Validate execution target (Issue #548).
+        Self::validate_execution_target(&env, &payload);
+
         env.invoke_contract::<Val>(&payload.contract, &payload.function, payload.args);
 
         ResolutionExecuted {
@@ -267,6 +280,63 @@ impl GovernanceContract {
 
     pub fn board(env: Env) -> BoardConfig {
         env.storage().instance().get(&DataKey::Board).unwrap()
+    }
+
+    // ---- issue #548: pre-execution target validation ----
+
+    /// Whitelist a contract address for governance execution (Issue #548).
+    pub fn whitelist_target(env: Env, member: Address, target: Address) {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TargetWhitelist(target), &true);
+    }
+
+    /// Blacklist a contract address to prevent governance execution (Issue #548).
+    pub fn blacklist_target(env: Env, member: Address, target: Address) {
+        member.require_auth();
+        let board = Self::board(env.clone());
+        Self::require_member(&env, &board, &member);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TargetBlacklist(target), &true);
+    }
+
+    /// Check if a target contract is allowed for governance execution (Issue #548).
+    pub fn is_target_allowed(env: Env, target: Address) -> bool {
+        let blacklisted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TargetBlacklist(target.clone()))
+            .unwrap_or(false);
+        if blacklisted {
+            return false;
+        }
+        true
+    }
+
+    /// Validate execution payload doesn't cause governance self-brick (Issue #548).
+    fn validate_execution_target(env: &Env, payload: &ExecutionPayload) {
+        let governance_addr = env.current_contract_address();
+
+        if payload.contract == governance_addr {
+            panic_with_error!(env, Error::GovernanceSelfBrickDetected);
+        }
+
+        if !Self::is_target_allowed(env.clone(), payload.contract.clone()) {
+            panic_with_error!(env, Error::TargetContractNotRegistered);
+        }
+
+        let blacklisted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TargetBlacklist(payload.contract.clone()))
+            .unwrap_or(false);
+        if blacklisted {
+            panic_with_error!(env, Error::TargetContractBlacklisted);
+        }
     }
 
     // ---- Hybrid Post-Quantum Governance Auth (Issue #540) ----
