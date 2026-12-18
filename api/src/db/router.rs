@@ -15,7 +15,7 @@
 //! per replica, written only by that replica's monitor task.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,17 @@ use tokio::sync::watch;
 pub const MAX_REPLICATION_LAG: Duration = Duration::from_secs(5);
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// After a write, reads go to the primary for this long, so a client that just
+/// wrote does not read stale data from a lagging replica (read-after-write pinning).
+pub const READ_AFTER_WRITE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Whether a read at `now_ms` falls inside the pin window opened by a write.
+/// `last_write_plus_one` is the write time in ms since the router started, plus one,
+/// so 0 means no write has happened yet.
+fn within_pin_window(last_write_plus_one: u64, now_ms: u64, window_ms: u64) -> bool {
+    last_write_plus_one != 0 && now_ms.saturating_sub(last_write_plus_one - 1) < window_ms
+}
 
 /// Replication lag in seconds, as seen by the replica.
 ///
@@ -61,6 +72,10 @@ pub struct DbRouter {
     primary: PgPool,
     replicas: Vec<Replica>,
     next_replica: AtomicUsize,
+    /// Router start time; write timestamps are measured from here.
+    started: Instant,
+    /// Ms since `started` of the latest write, plus one. 0 means none yet.
+    last_write_plus_one: AtomicU64,
 }
 
 impl DbRouter {
@@ -105,6 +120,8 @@ impl DbRouter {
             primary: PgPoolOptions::new().connect_lazy_with(primary),
             replicas,
             next_replica: AtomicUsize::new(0),
+            started: Instant::now(),
+            last_write_plus_one: AtomicU64::new(0),
         }
     }
 
@@ -119,11 +136,30 @@ impl DbRouter {
     /// `txid_current` …) cannot be told apart from a read. Send it, and
     /// every transaction, to [`DbRouter::primary`] directly.
     pub fn route(&self, sql: &str) -> &PgPool {
-        if is_replica_safe(sql) {
-            self.replica()
-        } else {
-            &self.primary
+        if !is_replica_safe(sql) {
+            self.last_write_plus_one
+                .store(self.now_ms() + 1, Ordering::Relaxed);
+            return &self.primary;
         }
+        if self.pinned_to_primary() {
+            return &self.primary;
+        }
+        self.replica()
+    }
+
+    /// Milliseconds since the router started.
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Whether a write happened within [`READ_AFTER_WRITE_WINDOW`], so reads must
+    /// use the primary.
+    fn pinned_to_primary(&self) -> bool {
+        within_pin_window(
+            self.last_write_plus_one.load(Ordering::Relaxed),
+            self.now_ms(),
+            READ_AFTER_WRITE_WINDOW.as_millis() as u64,
+        )
     }
 
     /// The primary pool, for writes and transactions.
@@ -373,5 +409,39 @@ mod tests {
 
         assert!(!router.replicas[0].in_rotation.load(Ordering::Relaxed));
         assert!(std::ptr::eq(router.route("SELECT 1"), router.primary()));
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::within_pin_window;
+
+    const WINDOW_MS: u64 = 5_000;
+
+    #[test]
+    fn no_write_yet_means_no_pin() {
+        assert!(!within_pin_window(0, 0, WINDOW_MS));
+        assert!(!within_pin_window(0, 1_000_000, WINDOW_MS));
+    }
+
+    #[test]
+    fn a_read_right_after_a_write_is_pinned() {
+        // Write at t = 1000 ms (stored as 1001).
+        assert!(within_pin_window(1_001, 1_000, WINDOW_MS));
+        assert!(within_pin_window(1_001, 5_999, WINDOW_MS));
+    }
+
+    #[test]
+    fn the_pin_expires_after_the_window() {
+        // Write at t = 1000 ms; the window ends at 6000 ms.
+        assert!(!within_pin_window(1_001, 6_000, WINDOW_MS));
+        assert!(!within_pin_window(1_001, 60_000, WINDOW_MS));
+    }
+
+    #[test]
+    fn a_write_at_time_zero_still_pins() {
+        // Stored as 1 so that 0 keeps meaning "never written".
+        assert!(within_pin_window(1, 0, WINDOW_MS));
+        assert!(!within_pin_window(1, WINDOW_MS, WINDOW_MS));
     }
 }
