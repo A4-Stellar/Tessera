@@ -32,6 +32,23 @@ export interface ServiceResult {
   checked_at: string;
   /** Optional error message for failed probes. */
   error?: string;
+  /**
+   * `quorum` when the status comes from multi-region probes (#92),
+   * `local` when it comes from this server's own probe.
+   */
+  source?: "quorum" | "local";
+  /** Per-region breakdown when `source` is `quorum`. */
+  regions?: RegionLatency[];
+}
+
+export interface RegionLatency {
+  region: string;
+  status: ServiceStatus;
+  latency_ms: number | null;
+  checked_at: string;
+  /** Ledgers behind the most advanced region (Soroban RPC only). */
+  ledger_lag?: number;
+}
 
 export interface StatusPayload {
   overall: OverallStatus;
@@ -203,27 +220,9 @@ export async function probeEndpoint(service: (typeof MONITORED_SERVICES)[0]): Pr
 
 /**
  * Compute the overall system status from an array of service results.
+ * Lives in `status.ts` so the quorum evaluator can share it.
  */
-export function computeOverallStatus(services: ServiceResult[]): OverallStatus {
-  const statuses = services.map((s) => s.status);
-
-  if (statuses.some((s) => s === "maintenance")) {
-    if (statuses.every((s) => s === "maintenance" || s === "operational")) {
-      return "maintenance";
-    }
-  }
-
-  const outageCount = statuses.filter((s) => s === "outage").length;
-  const degradedCount = statuses.filter((s) => s === "degraded").length;
-
-  if (outageCount > 0) {
-    return outageCount === statuses.length ? "major_outage" : "partial_outage";
-  }
-  if (degradedCount > 0) {
-    return "partial_outage";
-  }
-  return "all_operational";
-}
+export { computeOverallStatus } from "./status";
 
 /**
  * Generate synthetic 90-day uptime history for a given service.

@@ -85,3 +85,14 @@ docker compose logs -f
 | `RWA_DIVIDEND_ID` | *Testnet ID* | Dividend contract ID |
 | `RWA_COMPLIANCE_ID` | *Testnet ID* | Compliance contract ID |
 | `RWA_ASSET_TOKEN_ID` | *Testnet ID* | Asset Token contract ID |
+| `MONITOR_REGION` | `us-east` | Region this monitor runs in, reported to the status page |
+| `STATUS_PAGE_INGEST_URL` | *None* | Status page `POST /api/probes` URL; reporting is off when unset |
+| `STATUS_PAGE_INGEST_TOKEN` | *None* | Bearer token matching the status page's `PROBE_INGEST_TOKEN` |
+
+### Multi-region quorum
+
+Deploy one monitor per region (`us-east`, `eu-west`, `ap-southeast`) with
+`MONITOR_REGION` and `STATUS_PAGE_INGEST_URL` set. After every cycle each one
+reports its view of `soroban-rpc` and `tessera-api` to the status page. The
+status page only declares an outage when 2 of 3 regions agree for 2
+consecutive windows (see `status-page/README.md`).

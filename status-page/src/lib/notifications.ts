@@ -6,6 +6,7 @@
  */
 
 import type { IncidentRecord, WebhookSubscriber, EmailSubscriber } from "./monitor";
+import type { StatusTransition } from "./quorum";
 
 // ---------------------------------------------------------------------------
 // Webhook notifications
@@ -15,6 +16,8 @@ export interface WebhookPayload {
   event: "incident_created" | "incident_updated" | "status_changed";
   incident?: IncidentRecord;
   service_ids?: string[];
+  /** For `status_changed`: the confirmed transition that caused it. */
+  transition?: Pick<StatusTransition, "service_id" | "from" | "to">;
   timestamp: string;
   source: "tessera-status-page";
 }
@@ -71,6 +74,32 @@ export async function notifySubscribers(
   });
 
   return map;
+}
+
+/**
+ * Send `status_changed` webhooks for quorum-confirmed transitions only (#92).
+ *
+ * Transitions the quorum evaluator did not flag (a single region failing,
+ * or a quorum seen in only one window) are dropped, so a local network blip
+ * never pages subscribers. Returns the transitions that were dispatched.
+ */
+export async function notifyConfirmedTransitions(
+  subscribers: WebhookSubscriber[],
+  transitions: StatusTransition[],
+  now: Date = new Date()
+): Promise<StatusTransition[]> {
+  const confirmed = transitions.filter((t) => t.notify);
+  if (subscribers.length === 0) return [];
+  for (const t of confirmed) {
+    await notifySubscribers(subscribers, {
+      event: "status_changed",
+      service_ids: [t.service_id],
+      transition: { service_id: t.service_id, from: t.from, to: t.to },
+      timestamp: now.toISOString(),
+      source: "tessera-status-page",
+    });
+  }
+  return confirmed;
 }
 
 // ---------------------------------------------------------------------------

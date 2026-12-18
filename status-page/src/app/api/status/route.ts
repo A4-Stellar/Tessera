@@ -1,17 +1,24 @@
 /**
  * GET /api/status
  *
- * Server-side route that probes all monitored endpoints and returns a
- * structured `StatusPayload` JSON response.  Called by the client page
- * every 60 seconds.
+ * Server-side route that returns a structured `StatusPayload` JSON
+ * response. Called by the client page every 60 seconds.
  *
- * Response is not cached by Next.js (`no-store`) so every request
- * triggers a fresh set of probes.
+ * When synthetic monitors in several regions report to `/api/probes`, a
+ * service's status comes from the multi-region quorum (#92): it is only
+ * `outage` when at least `STATUS_QUORUM` regions agree for
+ * `STATUS_CONFIRM_WINDOWS` consecutive probe windows, and only those
+ * confirmed transitions are sent to `STATUS_WEBHOOK_URLS`. Without regional
+ * reports the route falls back to probing from this server alone and sends
+ * no notifications.
+ *
+ * Response is not cached by Next.js (`no-store`).
  */
 
 import { NextResponse } from "next/server";
 import {
   MONITORED_SERVICES,
+  ServiceResult,
   StatusPayload,
   computeOverallStatus,
   probeEndpoint,
@@ -22,29 +29,74 @@ import {
   PersistenceStore,
   persistenceStore,
 } from "@/lib/monitor";
+import { evaluateRegional, quorumSettings } from "@/lib/probe-store";
+import { notifyConfirmedTransitions } from "@/lib/notifications";
 
 export const runtime = "nodejs";
 // Never cache — always probe live
 export const revalidate = 0;
 export const dynamic = "force-dynamic";
 
-export async function GET(): Promise<NextResponse<StatusPayload & { uptime: ReturnType<typeof generateUptimeHistory>[] }>> {
+type StatusResponse = StatusPayload & {
+  probe_duration_ms: number;
+  uptime: ReturnType<typeof generateUptimeHistory>[];
+  quorum: { active: boolean; regions: string[]; quorum: number; confirm_windows: number };
+};
+
+function webhookSubscribers() {
+  return (process.env.STATUS_WEBHOOK_URLS ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean)
+    .map((url) => ({ url, events: ["status_changed" as const] }));
+}
+
+export async function GET(): Promise<NextResponse<StatusResponse>> {
   const probeStart = Date.now();
 
-  // Probe all services concurrently
-  const results = await Promise.all(MONITORED_SERVICES.map(probeEndpoint));
+  // Probe all services concurrently from this server (fallback and HTTP detail).
+  const local = await Promise.all(MONITORED_SERVICES.map(probeEndpoint));
+  const regional = evaluateRegional(MONITORED_SERVICES.map((s) => s.id));
 
-  const overall = computeOverallStatus(results);
+  const services: ServiceResult[] = local.map((result) => {
+    const verdict = regional?.services.find((v) => v.service_id === result.id);
+    if (!verdict || verdict.regions_reporting === 0) {
+      return { ...result, source: "local" };
+    }
+    return {
+      ...result,
+      status: verdict.status,
+      latency_ms: verdict.median_latency_ms,
+      error: verdict.status === "operational" ? undefined : result.error,
+      source: "quorum",
+      regions: verdict.regions.map((v) => ({
+        region: v.region,
+        status: v.effective_status,
+        latency_ms: v.latency_ms,
+        checked_at: v.checked_at,
+        ...(v.ledger_lag !== undefined ? { ledger_lag: v.ledger_lag } : {}),
+      })),
+    };
+  });
 
-  // Generate uptime history for each service
-  const uptime = MONITORED_SERVICES.map((s) => generateUptimeHistory(s.id));
+  if (regional) {
+    // Only quorum-confirmed outages and recoveries reach subscribers.
+    await notifyConfirmedTransitions(webhookSubscribers(), regional.transitions);
+  }
 
-  const payload = {
-    overall,
-    services: results,
+  const settings = quorumSettings();
+  const payload: StatusResponse = {
+    overall: computeOverallStatus(services),
+    services,
     checked_at: new Date().toISOString(),
     probe_duration_ms: Date.now() - probeStart,
-    uptime,
+    uptime: MONITORED_SERVICES.map((s) => generateUptimeHistory(s.id)),
+    quorum: {
+      active: regional !== null,
+      regions: settings.regions,
+      quorum: settings.quorum,
+      confirm_windows: settings.confirmWindows,
+    },
   };
 
   return NextResponse.json(payload, {

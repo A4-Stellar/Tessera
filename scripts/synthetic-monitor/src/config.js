@@ -45,6 +45,11 @@ export function loadConfig(env = process.env) {
     maxLedgerAgeSeconds,
     maxSnapshotAgeSeconds,
 
+    // Multi-region status-page reporting (#92)
+    region: (env.MONITOR_REGION || 'us-east').trim(),
+    statusPageIngestUrl: env.STATUS_PAGE_INGEST_URL || '',
+    statusPageIngestToken: env.STATUS_PAGE_INGEST_TOKEN || '',
+
     // Webhook Alerting
     discordWebhookUrl: env.DISCORD_WEBHOOK_URL || '',
     telegramBotToken: env.TELEGRAM_BOT_TOKEN || '',

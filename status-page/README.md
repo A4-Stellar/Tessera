@@ -40,7 +40,46 @@ TESSERA_DOCS_URL=https://tessera.finance
 
 # Public base URL for RSS feed links
 NEXT_PUBLIC_STATUS_URL=https://status.tessera.finance
+
+# Multi-region probe quorum (see below)
+PROBE_INGEST_TOKEN=change-me            # required to enable POST /api/probes
+STATUS_REGIONS=us-east,eu-west,ap-southeast
+STATUS_QUORUM=2                         # regions that must report an outage
+STATUS_CONFIRM_WINDOWS=2                # consecutive windows before it is confirmed
+PROBE_WINDOW_SECONDS=300                # match the monitors' CHECK_INTERVAL_SECONDS
+PROBE_STALE_SECONDS=900                 # older reports do not vote
+SOROBAN_LEDGER_LAG_TOLERANCE=10         # ledgers a region's RPC may lag the head
+STATUS_WEBHOOK_URLS=https://hooks.example.com/tessera   # confirmed transitions only
 ```
+
+## Multi-region probe quorum
+
+A probe from one location cannot tell a real outage from a blip in its own
+network path. Run `scripts/synthetic-monitor` in each region with
+`MONITOR_REGION` and `STATUS_PAGE_INGEST_URL=https://<status-page>/api/probes`.
+Each cycle posts that region's view of `soroban-rpc` (including its latest
+ledger) and `tessera-api` to `POST /api/probes`.
+
+`/api/status` then evaluates the latest report from each region once per
+probe window (`src/lib/quorum.ts`):
+
+- A service is `outage` only when at least `STATUS_QUORUM` regions report
+  `outage` in `STATUS_CONFIRM_WINDOWS` consecutive windows. One failing
+  region, or a quorum seen in a single window, shows as `degraded`.
+- A confirmed outage clears only after the same number of consecutive windows
+  without a quorum, so a flapping region does not toggle the banner.
+- Soroban RPC consensus: a region whose RPC lags the most advanced region by
+  more than `SOROBAN_LEDGER_LAG_TOLERANCE` ledgers votes `degraded`.
+- Only confirmed outages and recoveries are sent to `STATUS_WEBHOOK_URLS`.
+- Each service card shows the per-region status and latency. Its headline
+  latency is the median across regions.
+
+Without regional reports, the page falls back to probing from its own server
+and sends no notifications. The store is kept in the server process, so run
+one status-page instance, or back `src/lib/probe-store.ts` with a shared
+store.
+
+Run the quorum tests with `npm test`.
 
 ## Build & Deploy
 

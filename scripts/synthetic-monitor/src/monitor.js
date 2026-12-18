@@ -11,6 +11,7 @@ import { probeSorobanHealth, probeSorobanLatestLedger, probeSorobanContractEvent
 import { probeApiHealth, probeApiVersion, probeApiStats, probeApiAssets } from './probes/tesseraApi.js';
 import { evaluateIndexerGap } from './probes/gapDetector.js';
 import { dispatchAlert } from './alerting/notifier.js';
+import { reportToStatusPage } from './reporting/statusPageReporter.js';
 
 export class SyntheticMonitor {
   /**
@@ -111,6 +112,15 @@ export class SyntheticMonitor {
       }
     }
 
+    // Phase 4: Report this region's view to the status page quorum (#92)
+    let statusPageReport = { sent: false };
+    if (this.config.statusPageIngestUrl) {
+      statusPageReport = await reportToStatusPage(this.config, allProbeResults);
+      if (!statusPageReport.sent) {
+        console.warn(`[Monitor] Status page report from ${this.config.region} failed: ${statusPageReport.error}`);
+      }
+    }
+
     const durationMs = Date.now() - startTime;
     console.log(`[Monitor] Completed cycle in ${durationMs}ms - Status: ${allHealthy ? 'HEALTHY' : 'DEGRADED'}, Alerts: ${alertsTriggered}`);
 
@@ -119,7 +129,9 @@ export class SyntheticMonitor {
       durationMs,
       allHealthy,
       results: allProbeResults,
-      alertsTriggered
+      alertsTriggered,
+      region: this.config.region,
+      statusPageReport
     };
   }
 }
