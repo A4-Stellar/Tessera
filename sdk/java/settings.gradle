@@ -1,1 +1,4 @@
-rootProject.name = 'tessera-java-sdk'
+rootProject.name = 'tessera-java-sdk-parent'
+
+include 'tessera-java-sdk'
+include 'tessera-sdk-spring-boot-starter'

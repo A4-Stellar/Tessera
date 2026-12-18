@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
+import org.reactivestreams.Publisher;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -173,6 +174,9 @@ public class TesseraReactiveClient implements AutoCloseable {
      *
      * <p>Applies {@code Backpressure.BUFFER} strategy with configurable prefetch count
      * and resilience4j decorators.
+     *
+     * @param topics topics to filter on; none means every event
+     * @return the event stream
      */
     public Flux<TesseraEvent> streamEvents(String... topics) {
         return streamEvents(Arrays.asList(topics));
@@ -180,14 +184,59 @@ public class TesseraReactiveClient implements AutoCloseable {
 
     /**
      * Connects to the RSocket endpoint and streams events matching the requested topics.
+     *
+     * <p>The server treats a {@code requestStream} payload as a single topic, so:
+     * no topic sends an empty payload (every event), one topic uses {@code requestStream}
+     * with that topic as the payload data, and several topics open a
+     * {@code requestChannel} with one {@code subscribe:<topic>} message per topic.
+     *
+     * @param topics topics to filter on; {@code null} or empty means every event
+     * @return the event stream
      */
     public Flux<TesseraEvent> streamEvents(List<String> topics) {
-        String topicPayload = topics == null || topics.isEmpty()
-            ? "all"
-            : String.join(",", topics);
+        List<String> cleaned = topics == null
+            ? List.of()
+            : topics.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(t -> !t.isEmpty())
+                .distinct()
+                .toList();
 
+        if (cleaned.size() > 1) {
+            return streamEvents(Flux.fromIterable(cleaned).map(SubscriptionCommand::subscribe));
+        }
+
+        String topicPayload = cleaned.isEmpty() ? "" : cleaned.get(0);
         Flux<TesseraEvent> eventStream = getOrCreateRSocket()
             .flatMapMany(rsocket -> rsocket.requestStream(DefaultPayload.create(topicPayload)))
+            .map(this::decodePayload);
+
+        return decorate(eventStream);
+    }
+
+    /**
+     * Opens a bidirectional RSocket {@code requestChannel}: {@code commands} flows upstream
+     * as {@code subscribe:<topic>} / {@code unsubscribe:<topic>} payloads while matching
+     * events flow downstream. Topics can be added and removed for as long as the channel
+     * stays open.
+     *
+     * <p>RSocket carries the first payload in the {@code REQUEST_CHANNEL} frame itself, so
+     * the channel is opened when {@code commands} emits its first command.
+     *
+     * <p>Cancelling the returned {@link Flux} cancels the channel. Completing
+     * {@code commands} only half-closes it: events keep flowing.
+     *
+     * @param commands subscription changes, sent in order
+     * @return the event stream
+     */
+    public Flux<TesseraEvent> streamEvents(Publisher<SubscriptionCommand> commands) {
+        Objects.requireNonNull(commands, "commands");
+        Flux<Payload> upstream = Flux.from(commands)
+            .map(command -> DefaultPayload.create(command.toWire()));
+
+        Flux<TesseraEvent> eventStream = getOrCreateRSocket()
+            .flatMapMany(rsocket -> rsocket.requestChannel(upstream))
             .map(this::decodePayload);
 
         return decorate(eventStream);

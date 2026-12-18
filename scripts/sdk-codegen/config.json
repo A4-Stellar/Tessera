@@ -23,8 +23,8 @@
       "clients": ["sdk/csharp/src/Tessera.SDK/*.cs"]
     },
     "java": {
-      "models": ["sdk/java/src/main/java/io/tessera/sdk/model/*.java"],
-      "clients": ["sdk/java/src/main/java/io/tessera/sdk/*.java"]
+      "models": ["sdk/java/tessera-java-sdk/src/main/java/io/tessera/sdk/model/*.java"],
+      "clients": ["sdk/java/tessera-java-sdk/src/main/java/io/tessera/sdk/*.java"]
     },
     "typescript": {
       "models": [],
