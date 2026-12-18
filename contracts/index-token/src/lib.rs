@@ -51,6 +51,11 @@ pub enum IndexError {
     PriceUnavailable = 9,
     StalePrice = 10,
     EmptyIndex = 11,
+    RebalanceNotActive = 12,
+    NAVSlippageExceeded = 13,
+    InvalidRebalanceParams = 14,
+    InvalidGovernanceProposal = 15,
+    ConstituentFrozen = 16,
 }
 
 /// One basket component: `units` base units of `token` back one whole index
@@ -107,6 +112,27 @@ pub struct IndexConfig {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebalanceAuction {
+    pub target_weights: Vec<i128>,
+    pub governance_proposal_id: u64,
+    pub dutch_start_price: i128,
+    pub dutch_end_price: i128,
+    pub start_time: u64,
+    pub end_time: u64,
+    pub pre_rebalance_nav: i128,
+    pub nav_slippage_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SidePocketClaim {
+    pub component_token: Address,
+    pub balance: i128,
+    pub frozen_since: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum DataKey {
     Config,
     Basket,
@@ -116,6 +142,9 @@ enum DataKey {
     FeesOwed(Address),
     Balance(Address),
     Allowance(Address, Address),
+    RebalanceAuction,
+    SidePocketClaim(Address),
+    FrozenConstituents,
 }
 
 #[contract]
@@ -576,6 +605,141 @@ impl IndexToken {
         cfg.oracle = oracle;
         cfg.max_price_age = max_price_age;
         env.storage().instance().set(&DataKey::Config, &cfg);
+    }
+
+    // ── Rebalancing with Dutch Auction ─────────────────────────────────────
+
+    /// Initiate a rebalance auction with Dutch auction price discovery.
+    pub fn start_rebalance(
+        env: Env,
+        target_weights: Vec<i128>,
+        governance_proposal_id: u64,
+        dutch_start_price: i128,
+        dutch_end_price: i128,
+        duration_seconds: u64,
+        max_nav_slippage_bps: u32,
+    ) {
+        let cfg = config(&env);
+        cfg.admin.require_auth();
+
+        if target_weights.len() != basket(&env).len() {
+            panic_with_error!(&env, IndexError::InvalidBasket);
+        }
+        if dutch_start_price <= 0 || dutch_end_price < 0 || duration_seconds == 0 {
+            panic_with_error!(&env, IndexError::InvalidRebalanceParams);
+        }
+
+        let now = env.ledger().timestamp();
+        let pre_rebalance_nav = Self::index_price(env.clone());
+
+        let auction = RebalanceAuction {
+            target_weights,
+            governance_proposal_id,
+            dutch_start_price,
+            dutch_end_price,
+            start_time: now,
+            end_time: now.saturating_add(duration_seconds),
+            pre_rebalance_nav,
+            nav_slippage_bps: max_nav_slippage_bps,
+        };
+
+        env.storage()
+            .instance()
+            .set(&DataKey::RebalanceAuction, &Some(auction));
+
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("reb_start"),), governance_proposal_id);
+    }
+
+    /// Complete rebalance and verify NAV circuit breaker.
+    pub fn complete_rebalance(env: Env) {
+        let cfg = config(&env);
+        cfg.admin.require_auth();
+
+        let auction: Option<RebalanceAuction> = env
+            .storage()
+            .instance()
+            .get(&DataKey::RebalanceAuction);
+
+        if auction.is_none() {
+            panic_with_error!(&env, IndexError::RebalanceNotActive);
+        }
+
+        let rebalance = auction.unwrap();
+        let post_rebalance_nav = Self::index_price(env.clone());
+        let nav_change_bps = if rebalance.pre_rebalance_nav > 0 {
+            ((post_rebalance_nav - rebalance.pre_rebalance_nav) * 10_000)
+                / rebalance.pre_rebalance_nav
+        } else {
+            0
+        };
+
+        if nav_change_bps.abs() > (rebalance.nav_slippage_bps as i128) {
+            panic_with_error!(&env, IndexError::NAVSlippageExceeded);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::RebalanceAuction);
+
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("reb_done"),), post_rebalance_nav);
+    }
+
+    /// Mark a constituent as frozen and create side-pocket claim for illiquid assets.
+    pub fn freeze_constituent(env: Env, component_token: Address) {
+        let cfg = config(&env);
+        cfg.admin.require_auth();
+
+        let held = reserve(&env, &component_token);
+        if held <= 0 {
+            return;
+        }
+
+        let claim = SidePocketClaim {
+            component_token: component_token.clone(),
+            balance: held,
+            frozen_since: env.ledger().timestamp(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SidePocketClaim(component_token.clone()), &claim);
+
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("frozen"),), component_token);
+    }
+
+    /// Redeem side-pocket claim for frozen constituent.
+    pub fn redeem_side_pocket(env: Env, holder: Address, component_token: Address) {
+        holder.require_auth();
+
+        let claim: Option<SidePocketClaim> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SidePocketClaim(component_token.clone()));
+
+        if claim.is_none() {
+            panic_with_error!(&env, IndexError::ConstituentFrozen);
+        }
+
+        let side_pocket = claim.unwrap();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::SidePocketClaim(component_token.clone()));
+
+        token::Client::new(&env, &component_token).transfer(
+            &env.current_contract_address(),
+            &holder,
+            &side_pocket.balance,
+        );
+
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("sidepot"),), (holder, side_pocket.balance));
     }
 
     // ── Views ──────────────────────────────────────────────────────────────
