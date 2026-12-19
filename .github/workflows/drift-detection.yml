@@ -1,0 +1,85 @@
+name: infra-drift-detection
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  TERRAFORM_VERSION: "1.9.8"
+
+jobs:
+  terraform-drift:
+    name: Terraform drift (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    defaults:
+      run:
+        working-directory: infrastructure/terraform/environments/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - run: terraform init -input=false -lock=false
+      # Exit codes: 0 = no changes, 1 = error, 2 = drift (changes pending).
+      - name: Plan with detailed exit code
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -lock=false -detailed-exitcode -no-color > plan.txt 2>&1
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+      - name: Alert on drift
+        if: steps.plan.outputs.exit == '2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create -R "$GITHUB_REPOSITORY" \
+            --title "Infrastructure drift detected: ${{ matrix.env }}" \
+            --label infrastructure --body "Scheduled \`terraform plan\` reports pending changes for \`${{ matrix.env }}\`. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Fail on plan error
+        if: steps.plan.outputs.exit == '1'
+        run: exit 1
+
+  pulumi-drift:
+    name: Pulumi drift (${{ matrix.stack }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [dev, prod]
+    defaults:
+      run:
+        working-directory: infrastructure/pulumi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - run: npm ci
+      - name: Install Pulumi CLI
+        run: curl -fsSL https://get.pulumi.com | sh -s -- --version 3.140.0
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - name: Refresh and expect no changes
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+        run: |
+          export PATH="$HOME/.pulumi/bin:$PATH"
+          pulumi stack select "${{ matrix.stack }}"
+          pulumi refresh --yes --expect-no-changes

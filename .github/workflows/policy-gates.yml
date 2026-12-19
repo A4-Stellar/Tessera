@@ -1,0 +1,63 @@
+name: infra-policy-gates
+
+on:
+  pull_request:
+    paths:
+      - "infrastructure/terraform/**"
+      - "infrastructure/policies/**"
+      - ".github/workflows/policy-gates.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CONFTEST_VERSION: "0.56.0"
+  TERRAFORM_VERSION: "1.9.8"
+
+jobs:
+  rego-unit-tests:
+    name: Rego policy negative and positive checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install conftest
+        run: |
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" -o /tmp/conftest.tgz
+          tar -xzf /tmp/conftest.tgz -C /tmp conftest
+          sudo install /tmp/conftest /usr/local/bin/conftest
+      - name: Verify policies
+        run: conftest verify --policy infrastructure/policies/terraform
+
+  plan-policy-check:
+    name: Conftest on terraform plan (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    needs: rego-unit-tests
+    # Requires cloud credentials; skipped on forks and when secrets are not configured.
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    defaults:
+      run:
+        working-directory: infrastructure/terraform/environments/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - name: Install conftest
+        run: |
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" -o /tmp/conftest.tgz
+          tar -xzf /tmp/conftest.tgz -C /tmp conftest
+          sudo install /tmp/conftest /usr/local/bin/conftest
+      - run: terraform init -input=false -lock=false
+      - run: terraform plan -input=false -lock=false -out=tfplan.binary
+      - run: terraform show -json tfplan.binary > "${RUNNER_TEMP}/plan.json"
+      - name: Enforce policies
+        run: conftest test --policy "$GITHUB_WORKSPACE/infrastructure/policies/terraform" "${RUNNER_TEMP}/plan.json"
