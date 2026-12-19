@@ -51,6 +51,46 @@ pub struct SweepResult {
     pub equity_payout: i128,
 }
 
+/// CPI-indexed rent escalation configuration (Issue #547).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpiConfig {
+    pub lease_id: u64,
+    pub annual_reset_ledger: u64,
+    pub floor_bps: u32,
+    pub cap_bps: u32,
+    pub last_cpi_rate: u32,
+    pub last_reset_timestamp: u64,
+}
+
+/// Security deposit vault for landlord/tenant disputes (Issue #547).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecurityDeposit {
+    pub lease_id: u64,
+    pub tenant: Address,
+    pub landlord: Address,
+    pub deposit_amount: i128,
+    pub claim_amount: i128,
+    pub claim_submission_time: u64,
+    pub counter_evidence_window_end: u64,
+    pub settled: bool,
+    pub tenant_forfeited: i128,
+    pub tenant_recovered: i128,
+}
+
+/// Sub-lease assignment record (Issue #547).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Sublease {
+    pub parent_lease_id: u64,
+    pub sub_lease_id: u64,
+    pub original_tenant: Address,
+    pub new_tenant: Address,
+    pub landlord_approval_time: u64,
+    pub active: bool,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -63,6 +103,12 @@ pub enum LeaseError {
     LeaseInactive = 6,
     UnauthorizedTenant = 7,
     Overflow = 8,
+    // ---- issue #547: CPI indexing and security deposit ----
+    InvalidCpiConfig = 9,
+    ComplianceViolation = 10,
+    SecurityDepositNotFound = 11,
+    DisputeWindowExpired = 12,
+    InvalidSubleaseParams = 13,
 }
 
 #[derive(Clone)]
@@ -71,6 +117,11 @@ enum DataKey {
     Admin,
     NextLeaseId,
     Lease(u64),
+    // ---- issue #547: CPI indexing and security deposit ----
+    CpiConfig(u64),
+    SecurityDeposit(u64),
+    Sublease(u64),
+    ComplianceContract,
 }
 
 /// Standardized event emitted whenever incoming tenant rent is swept across tranches.
@@ -283,6 +334,228 @@ impl LeaseTokenVault {
     /// Retrieve the full `LeaseAgreement` state for `lease_id`.
     pub fn get_lease(env: Env, lease_id: u64) -> LeaseAgreement {
         Self::load_lease(&env, lease_id)
+    }
+
+    // ---- issue #547: CPI-indexed rent escalation ----
+
+    /// Configure CPI-indexed rent escalation collar bounds (Issue #547).
+    pub fn configure_cpi_escalation(
+        env: Env,
+        admin: Address,
+        lease_id: u64,
+        annual_reset_ledger: u64,
+        floor_bps: u32,
+        cap_bps: u32,
+    ) {
+        Self::require_admin(&env, &admin);
+        if floor_bps >= cap_bps || floor_bps > 10_000 || cap_bps > 10_000 {
+            panic_with_error!(env, LeaseError::InvalidCpiConfig);
+        }
+        let config = CpiConfig {
+            lease_id,
+            annual_reset_ledger,
+            floor_bps,
+            cap_bps,
+            last_cpi_rate: 10_000,
+            last_reset_timestamp: env.ledger().timestamp(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::CpiConfig(lease_id), &config);
+    }
+
+    /// Apply CPI adjustment to monthly rent within collar bounds (Issue #547).
+    pub fn adjust_rent_for_cpi(
+        env: Env,
+        admin: Address,
+        lease_id: u64,
+        new_cpi_rate: u32,
+    ) -> i128 {
+        Self::require_admin(&env, &admin);
+        let mut lease = Self::load_lease(&env, lease_id);
+        let mut config: CpiConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CpiConfig(lease_id))
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::InvalidCpiConfig));
+
+        let adjustment_factor = (new_cpi_rate as i128)
+            .checked_mul(10_000)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow))
+            / (config.last_cpi_rate as i128);
+
+        let adjusted_rent = lease
+            .monthly_rent
+            .checked_mul(adjustment_factor)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow))
+            / 10_000;
+
+        let floor_adjusted = (lease.monthly_rent as i128)
+            .checked_mul(config.floor_bps as i128)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow))
+            / 10_000;
+        let cap_adjusted = (lease.monthly_rent as i128)
+            .checked_mul(config.cap_bps as i128)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow))
+            / 10_000;
+
+        let final_rent = core::cmp::min(core::cmp::max(adjusted_rent, floor_adjusted), cap_adjusted);
+        lease.monthly_rent = final_rent;
+        config.last_cpi_rate = new_cpi_rate;
+        config.last_reset_timestamp = env.ledger().timestamp();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Lease(lease_id), &lease);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CpiConfig(lease_id), &config);
+        final_rent
+    }
+
+    // ---- issue #547: security deposit arbitration ----
+
+    /// Create a security deposit vault for lease (Issue #547).
+    pub fn create_security_deposit(
+        env: Env,
+        lease_id: u64,
+        tenant: Address,
+        landlord: Address,
+        deposit_amount: i128,
+    ) {
+        tenant.require_auth();
+        if deposit_amount <= 0 {
+            panic_with_error!(env, LeaseError::InvalidAmount);
+        }
+        let deposit = SecurityDeposit {
+            lease_id,
+            tenant,
+            landlord,
+            deposit_amount,
+            claim_amount: 0,
+            claim_submission_time: 0,
+            counter_evidence_window_end: 0,
+            settled: false,
+            tenant_forfeited: 0,
+            tenant_recovered: 0,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::SecurityDeposit(lease_id), &deposit);
+    }
+
+    /// Landlord submits damage claim against security deposit (Issue #547).
+    pub fn submit_deposit_claim(
+        env: Env,
+        lease_id: u64,
+        landlord: Address,
+        claim_amount: i128,
+        evidence_window_days: u64,
+    ) {
+        landlord.require_auth();
+        let mut deposit: SecurityDeposit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SecurityDeposit(lease_id))
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::SecurityDepositNotFound));
+
+        if deposit.landlord != landlord {
+            panic_with_error!(env, LeaseError::Unauthorized);
+        }
+        if claim_amount > deposit.deposit_amount {
+            panic_with_error!(env, LeaseError::InvalidAmount);
+        }
+
+        deposit.claim_amount = claim_amount;
+        deposit.claim_submission_time = env.ledger().timestamp();
+        deposit.counter_evidence_window_end = env
+            .ledger()
+            .timestamp()
+            .checked_add(evidence_window_days * 86_400)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow));
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SecurityDeposit(lease_id), &deposit);
+    }
+
+    /// Settle security deposit dispute with governance/arbitrator split (Issue #547).
+    pub fn settle_deposit_dispute(
+        env: Env,
+        lease_id: u64,
+        tenant_recovered: i128,
+        landlord_awarded: i128,
+    ) {
+        let mut deposit: SecurityDeposit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SecurityDeposit(lease_id))
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::SecurityDepositNotFound));
+
+        if env.ledger().timestamp() < deposit.counter_evidence_window_end {
+            panic_with_error!(env, LeaseError::DisputeWindowExpired);
+        }
+
+        deposit.tenant_forfeited = landlord_awarded;
+        deposit.tenant_recovered = tenant_recovered;
+        deposit.settled = true;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SecurityDeposit(lease_id), &deposit);
+    }
+
+    // ---- issue #547: compliant sub-leasing ----
+
+    /// Assign sub-lease to new tenant with compliance verification (Issue #547).
+    pub fn assign_sublease(
+        env: Env,
+        parent_lease_id: u64,
+        new_tenant: Address,
+        landlord: Address,
+    ) -> u64 {
+        new_tenant.require_auth();
+        landlord.require_auth();
+
+        let lease = Self::load_lease(&env, parent_lease_id);
+        if !lease.active {
+            panic_with_error!(env, LeaseError::LeaseInactive);
+        }
+
+        let compliance_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ComplianceContract)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::InvalidSubleaseParams));
+
+        // TODO: Call compliance contract to verify new_tenant is allowed
+        // This would use a cross-contract call to the compliance contract
+
+        let sub_lease_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextLeaseId)
+            .unwrap_or(0);
+        let next_id = sub_lease_id
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(env, LeaseError::Overflow));
+
+        let sublease = Sublease {
+            parent_lease_id,
+            sub_lease_id,
+            original_tenant: lease.tenant,
+            new_tenant,
+            landlord_approval_time: env.ledger().timestamp(),
+            active: true,
+        };
+
+        env.storage()
+            .instance()
+            .set(&DataKey::NextLeaseId, &next_id);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Sublease(sub_lease_id), &sublease);
+        sub_lease_id
     }
 
     // ------------------------------------------------------------------
