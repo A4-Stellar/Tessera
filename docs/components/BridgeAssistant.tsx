@@ -585,10 +585,12 @@ export function BridgeAssistant() {
               disabled={isRunning}
               placeholder="e.g. 100"
               aria-label="Amount to bridge"
-              className="rounded-xl border border-white/10 bg-base-950/80 px-3 py-2 text-white outline-none transition focus:border-brand-500 disabled:opacity-50"
+              aria-invalid={Boolean(formErrors.amount)}
+              aria-describedby={formErrors.amount ? `${titleId}-amount-error` : undefined}
+              className="rounded-xl border border-white/10 bg-base-950/80 px-3 py-2 text-white outline-none transition focus:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-400 disabled:opacity-50"
             />
             {formErrors.amount && (
-              <span role="alert" className="text-xs text-red-300">
+              <span id={`${titleId}-amount-error`} role="alert" className="text-xs text-red-300">
                 {formErrors.amount}
               </span>
             )}
@@ -606,10 +608,12 @@ export function BridgeAssistant() {
               disabled={isRunning}
               placeholder="0x…"
               aria-label="Destination EVM address"
-              className="rounded-xl border border-white/10 bg-base-950/80 px-3 py-2 font-mono text-white outline-none transition focus:border-brand-500 disabled:opacity-50"
+              aria-invalid={Boolean(formErrors.destinationAddress)}
+              aria-describedby={formErrors.destinationAddress ? `${titleId}-address-error` : undefined}
+              className="rounded-xl border border-white/10 bg-base-950/80 px-3 py-2 font-mono text-white outline-none transition focus:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-400 disabled:opacity-50"
             />
             {formErrors.destinationAddress && (
-              <span role="alert" className="text-xs text-red-300">
+              <span id={`${titleId}-address-error`} role="alert" className="text-xs text-red-300">
                 {formErrors.destinationAddress}
               </span>
             )}

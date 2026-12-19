@@ -131,7 +131,7 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
           type="button"
           role="tab"
           aria-selected={view === "distribution"}
-          aria-controls="cap-table-panel"
+          aria-controls={!loading && !error && activeData.length > 0 ? "cap-table-panel" : undefined}
           tabIndex={view === "distribution" ? 0 : -1}
           onClick={() => setView("distribution")}
           onKeyDown={handleTabKeyDown}
@@ -148,7 +148,7 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
           type="button"
           role="tab"
           aria-selected={view === "jurisdictions"}
-          aria-controls="cap-table-panel"
+          aria-controls={!loading && !error && activeData.length > 0 ? "cap-table-panel" : undefined}
           tabIndex={view === "jurisdictions" ? 0 : -1}
           onClick={() => setView("jurisdictions")}
           onKeyDown={handleTabKeyDown}

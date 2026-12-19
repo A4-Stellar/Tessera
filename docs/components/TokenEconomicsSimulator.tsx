@@ -272,7 +272,7 @@ export default function TokenEconomicsSimulator({
             type="button"
             onClick={() => setRunId((value) => value + 1)}
             disabled={running}
-            className="rounded-md bg-brand-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            className="rounded-md bg-brand-500 px-4 py-2 text-sm font-semibold text-base-950 disabled:opacity-50"
           >
             {running ? `Running ${Math.round(progress * 100)}%` : "Run simulation"}
           </button>
@@ -322,7 +322,7 @@ export default function TokenEconomicsSimulator({
         ))}
       </div>
 
-      <div className="mt-5" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
+      <div className="mt-5" role="progressbar" aria-label="Simulation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
         <div className="h-1.5 w-full overflow-hidden rounded bg-white/10">
           <div className="h-full bg-brand-400 transition-all" style={{ width: `${progress * 100}%` }} />
         </div>

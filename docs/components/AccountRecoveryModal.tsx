@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import { useDialogFocus } from "@/hooks/useDialogFocus";
 
 interface IdentityProvider {
   role: string;
@@ -45,18 +46,9 @@ export function AccountRecoveryModal({
     }
   }, [isOpen]);
 
-  // Trap focus and close on Escape
-  useEffect(() => {
-    if (!isOpen) return;
-
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  // Focus moves into the dialog, Tab stays inside it, Escape closes it and
+  // focus returns to whatever opened it.
+  useDialogFocus(modalRef, isOpen, onClose);
 
   // Step 1: Query registered signers and identities for address
   async function handleLookupAccount(e: React.FormEvent) {
@@ -151,6 +143,7 @@ export function AccountRecoveryModal({
     >
       <div
         ref={modalRef}
+        tabIndex={-1}
         className="w-full max-w-xl rounded-2xl bg-zinc-900 border border-zinc-800 p-6 shadow-2xl text-zinc-100"
       >
         <div className="flex items-center justify-between pb-4 border-b border-zinc-800">
@@ -181,10 +174,14 @@ export function AccountRecoveryModal({
         </div>
 
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs">
+          <div role="alert" className="mb-4 p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs">
             {error}
           </div>
         )}
+
+        <p role="status" className="sr-only">
+          {loading ? "Working…" : step === 4 ? "Recovery transaction co-signed." : ""}
+        </p>
 
         {/* Step 1: Account Lookup */}
         {step === 1 && (
@@ -214,7 +211,7 @@ export function AccountRecoveryModal({
               <button
                 type="submit"
                 disabled={loading || !accountAddress.trim()}
-                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition disabled:opacity-50"
+                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 text-white transition disabled:opacity-50"
               >
                 {loading ? "Checking..." : "Next: Verify Identities →"}
               </button>
@@ -304,7 +301,7 @@ export function AccountRecoveryModal({
               <button
                 type="submit"
                 disabled={loading || !newSignerKey.trim()}
-                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition disabled:opacity-50"
+                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 text-white transition disabled:opacity-50"
               >
                 {loading ? "Verifying & Co-signing..." : "Co-Sign Recovery Transaction →"}
               </button>
@@ -353,7 +350,7 @@ export function AccountRecoveryModal({
               </button>
               <button
                 onClick={onClose}
-                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition"
+                className="px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 text-white transition"
               >
                 Done
               </button>

@@ -280,6 +280,8 @@ function AssetComparison({
     if (assetsProp) setCatalog(assetsProp);
   }, [assetsProp]);
 
+  // Polite announcement of WebSocket-driven refreshes (WCAG 4.1.3).
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const refreshAsset = useCallback(
     async (id: string, summaries: Map<string, ApiAsset> = apiAssets) => {
       const summary = summaries.get(id);
@@ -288,6 +290,7 @@ function AssetComparison({
         const loaded = await loadCompareAsset(apiBaseUrl, summary);
         setCatalog((prev) => prev.map((a) => (a.id === id ? loaded : a)));
         setUpdatedAt(new Date());
+        setLiveAnnouncement(`${loaded.name} metrics updated.`);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -405,6 +408,11 @@ function AssetComparison({
     <section aria-labelledby={headingId} className="my-6 rounded-xl border border-white/10 bg-white/[0.03] p-4">
       {live && source === "api" && liveContracts.size > 0 && (
         <LiveRefresh url={wsUrlFor(apiBaseUrl)} contracts={liveContracts} onChange={scheduleRefresh} />
+      )}
+      {live && (
+        <p role="status" aria-live="polite" className="sr-only">
+          {liveAnnouncement}
+        </p>
       )}
       <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div>
