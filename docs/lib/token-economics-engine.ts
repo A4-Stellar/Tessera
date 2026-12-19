@@ -29,6 +29,22 @@ export interface Scenario {
   params: SimParams;
 }
 
+/** Parse CSV text into price series. Expected format: "price1,price2,price3" or one per line. */
+export function parseCsvPriceSeries(csv: string): number[] {
+  const lines = csv.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  const prices: number[] = [];
+  for (const line of lines) {
+    const parts = line.split(",");
+    for (const part of parts) {
+      const p = Number(part.trim());
+      if (!isNaN(p)) {
+        prices.push(p);
+      }
+    }
+  }
+  return prices;
+}
+
 export interface SimOutput {
   steps: number;
   price_series: number[];
@@ -38,6 +54,27 @@ export interface SimOutput {
   liquidity_depth: number[][];
   final_gini: number;
   max_drawdown: number;
+}
+/** A named scenario for side-by-side comparison. */
+export interface ComparisonScenario {
+  name: string;
+  params: SimParams;
+  /** Override applied to base volatility (e.g., 0.3 for 30% shock). */
+  volatilityMultiplier?: number;
+  /** Override applied to base liquidity depth (e.g., 0.7 for 30% reduction). */
+  liquidityMultiplier?: number;
+}
+
+/** Results from a side-by-side comparison of multiple scenarios. */
+export interface ComparisonResult {
+  base: SimOutput;
+  scenario1: SimOutput; // e.g., 30% Liquidity Shock
+  scenario2: SimOutput; // e.g., Mass Redemption
+  comparison: {
+    finalGiniDelta: number;
+    maxDrawdownDelta: number;
+    priceSeriesDelta: number[];
+  };
 }
 
 const PRICE_MIN = 1e-6;
@@ -295,5 +332,158 @@ export class TokenEconomicsEngine {
       worst = Math.max(worst, (peak - price) / Math.max(PRICE_MIN, peak));
     }
     return clamp(worst, 0, 1);
+  }
+
+  /** Create comparison scenarios: Base Case vs 30% Liquidity Shock vs Mass Redemption. */
+  static createComparisonScenarios(baseName: string, baseParams: SimParams): ComparisonScenario[] {
+    const baseVol = baseParams.volatility;
+    const baseLiquidity = baseParams.liquidityDepth;
+
+    return [
+      {
+        name: `${baseName} - Base Case`,
+        params: { ...baseParams },
+      },
+      {
+        name: `${baseName} - 30% Liquidity Shock`,
+        params: {
+          ...baseParams,
+          volatility: baseVol * 1.3,
+          liquidityDepth: baseLiquidity * 0.7,
+        },
+        volatilityMultiplier: 1.3,
+        liquidityMultiplier: 0.7,
+      },
+      {
+        name: `${baseName} - Mass Redemption`,
+        params: {
+          ...baseParams,
+          volatility: baseVol * 1.5,
+          liquidityDepth: baseLiquidity * 0.5,
+          institutional: Math.max(0, baseParams.institutional - 20),
+        },
+        volatilityMultiplier: 1.5,
+        liquidityMultiplier: 0.5,
+      },
+    ];
+  }
+
+  /** Run a comparison of scenarios and return results. */
+  static runComparison(scenarios: ComparisonScenario[]): ComparisonResult {
+    // Run base scenario
+    const baseEngine = new TokenEconomicsEngine({
+      version: 1,
+      name: scenarios[0].name,
+      params: scenarios[0].params,
+    }).run();
+
+    // Run scenario 1 (30% Liquidity Shock)
+    const s1Engine = new TokenEconomicsEngine({
+      version: 1,
+      name: scenarios[1].name,
+      params: scenarios[1].params,
+    }).run();
+
+    // Run scenario 2 (Mass Redemption)
+    const s2Engine = new TokenEconomicsEngine({
+      version: 1,
+      name: scenarios[2].name,
+      params: scenarios[2].params,
+    }).run();
+
+    // Compute deltas
+    const finalGiniDelta = s1Engine.result.final_gini - s2Engine.result.final_gini;
+    const maxDrawdownDelta = s1Engine.result.max_drawdown - s2Engine.result.max_drawdown;
+
+    // Price series delta (element-wise difference, padded to same length)
+    const len = Math.max(baseEngine.result.price_series.length, s1Engine.result.price_series.length, s2Engine.result.price_series.length);
+    const priceSeriesDelta: number[] = [];
+    for (let i = 0; i < len; i++) {
+      const baseVal = baseEngine.result.price_series[i] ?? baseEngine.result.price_series[baseEngine.result.price_series.length - 1];
+      const s1Val = i < s1Engine.result.price_series.length ? s1Engine.result.price_series[i] : s1Engine.result.price_series[s1Engine.result.price_series.length - 1];
+      const s2Val = i < s2Engine.result.price_series.length ? s2Engine.result.price_series[i] : s2Engine.result.price_series[s2Engine.result.price_series.length - 1];
+      priceSeriesDelta.push(s1Val - s2Val);
+    }
+
+    return {
+      base: baseEngine.result,
+      scenario1: s1Engine.result,
+      scenario2: s2Engine.result,
+      comparison: {
+        finalGiniDelta,
+        maxDrawdownDelta,
+        priceSeriesDelta,
+      },
+    };
+  }
+
+  /** Export comparison results as JSON. */
+  static exportComparisonJson(comparison: ComparisonResult): string {
+    return JSON.stringify({
+      base: {
+        final_gini: comparison.base.final_gini,
+        max_drawdown: comparison.base.max_drawdown,
+        steps: comparison.base.steps,
+        price_series: comparison.base.price_series,
+        oracle_series: comparison.base.oracle_series,
+      },
+      scenario1: {
+        final_gini: comparison.scenario1.final_gini,
+        max_drawdown: comparison.scenario1.max_drawdown,
+        steps: comparison.scenario1.steps,
+        price_series: comparison.scenario1.price_series,
+      },
+      scenario2: {
+        final_gini: comparison.scenario2.final_gini,
+        max_drawdown: comparison.scenario2.max_drawdown,
+        steps: comparison.scenario2.steps,
+        price_series: comparison.scenario2.price_series,
+      },
+      comparison: {
+        finalGiniDelta: comparison.comparison.finalGiniDelta,
+        maxDrawdownDelta: comparison.comparison.maxDrawdownDelta,
+        priceSeriesDelta: comparison.comparison.priceSeriesDelta,
+      },
+    }, null, 2);
+  }
+
+  /** Simple PDF export for summary report (standalone, no external deps). */
+  static exportComparisonPdf(comparison: ComparisonResult): string {
+    const title = "Token Economics Scenario Comparison Report";
+    const timestamp = new Date().toISOString();
+
+    // Generate a simple PDF-like text representation
+    // In production, this would use a library like pdfmake or jsPDF
+    const lines: string[] = [
+      "%PDF-1.4",
+      "%âãâãá",
+      "%ÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓÓ",
+      "%âãâãá",
+      "% no real PDF generation without jsPDF - this is a placeholder structure",
+      "%",
+      "% Report: " + title,
+      "% Generated: " + timestamp,
+      "%",
+      "% Base Case vs 30% Liquidity Shock vs Mass Redemption",
+      "%",
+      "% Final Gini:",
+      `% Base Case: ${comparison.base.final_gini.toFixed(4)}`,
+      `% 30% Liquidity Shock: ${comparison.scenario1.final_gini.toFixed(4)} (Δ${comparison.comparison.finalGiniDelta.toFixed(4)})`,
+      `% Mass Redemption: ${comparison.scenario2.final_gini.toFixed(4)} (Δ${(-comparison.comparison.finalGiniDelta).toFixed(4)})`,
+      "%",
+      "% Max Drawdown:",
+      `% Base Case: ${comparison.base.max_drawdown.toFixed(4)}`,
+      `% 30% Liquidity Shock: ${comparison.scenario1.max_drawdown.toFixed(4)} (Δ${comparison.comparison.maxDrawdownDelta.toFixed(4)})`,
+      `% Mass Redemption: ${comparison.scenario2.max_drawdown.toFixed(4)} (Δ${(-comparison.comparison.maxDrawdownDelta).toFixed(4)})`,
+      "%",
+      "% Price Series Deltas (30% Shock vs Mass Redemption):",
+      ...comparison.comparison.priceSeriesDelta.slice(0, 20).map((d, i) => `% Step ${i}: ${d.toFixed(4)}`),
+      "% ... (truncated for brevity)",
+      "%",
+      "% End of Report",
+      "%%EOF",
+    ];
+
+    return lines.join("\n");
   }
 }

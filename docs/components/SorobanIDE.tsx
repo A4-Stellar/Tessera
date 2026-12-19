@@ -384,7 +384,7 @@ export function SorobanIDE({
     }
 
     // Direct invocation via emulator for reliability across environments
-    const result = executeHostCall("transfer", args);
+    const result = executeHostCall("transfer", args, INITIAL_ASSET_TOKEN_STATE, []);
     setInvocationResult(result);
     setResourceUsage(result.metrics);
     setIsExecuting(false);
@@ -700,6 +700,48 @@ export function SorobanIDE({
                     {resourceUsage.storageWrites}
                   </div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Execution Timeline & Call Frames */}
+          {invocationResult?.callFrames?.length > 0 && (
+            <div
+              className="mt-4 rounded-md border border-white/10 bg-base-950 p-3"
+              data-testid="execution-timeline"
+            >
+              <h5 className="text-xs font-bold uppercase tracking-wider text-base-300">
+                Execution Call Frames
+              </h5>
+              <p className="mt-1 text-xs text-base-300">
+                {invocationResult.callFrames.length} cross-contract call(s) traced
+              </p>
+              <div className="mt-3 max-h-80 overflow-y-auto space-y-2">
+                {invocationResult.callFrames.map((frame) => (
+                  <div
+                    key={frame.id}
+                    className="rounded border border-white/5 bg-base-900/50 p-2 flex items-start gap-3"
+                  >
+                    <div className="w-2 h-2 rounded-full bg-opacity-50 bg-emerald-500 flex-shrink-0 mt-1"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-semibold text-base-100 truncate">
+                        {frame.functionName}
+                      </div>
+                      <p className="text-[10px] text-base-400">
+                        {frame.parentId ? `called by ${frame.parentId}` : `root call`}
+                      </p>
+                      <p className="text-[10px] text-base-400">
+                        {frame.success ? "success" : "failed"} — {frame.error || ""}
+                      </p>
+                    </div>
+                    <div className="w-16 text-xs text-base-300 whitespace-nowrap">
+                      {frame.storageDiff.before === frame.storageDiff.after
+                        ? "—"
+                        : "storage diff"}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
