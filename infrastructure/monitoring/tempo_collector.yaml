@@ -7,7 +7,7 @@
 #                         │  load_balancing exporter, routed by trace ID
 #                         ▼
 #                      otel-gateway (Deployment, per region)
-#                         │  tail_sampling: 100% errors, 5% of the rest
+#                         │  tail_sampling: errors, 5xx, >500ms kept; 100 spans/s of the rest
 #                         ▼  OTLP/gRPC, gzip, TLS
 #                      central Grafana Tempo distributor
 #
@@ -118,9 +118,9 @@ data:
         limit_percentage: 80
         spike_limit_percentage: 25
 
-      # Cost-optimised sampling. Policies are OR-ed: a trace is kept when any
-      # policy samples it. probabilistic hashes the trace ID, so the 5% cut
-      # is consistent across replicas and regions.
+      # Tail-based sampling (Issue #472). Policies are OR-ed: a trace is kept
+      # when any policy samples it. Errors, HTTP 5xx and slow traces (>500ms)
+      # are always kept; the remaining traces are rate limited to 100 spans/s.
       tail_sampling:
         decision_wait: 10s
         num_traces: 100000
@@ -139,10 +139,14 @@ data:
               key: http.response.status_code
               min_value: 500
               max_value: 599
-          - name: keep-5pct-of-successful
-            type: probabilistic
-            probabilistic:
-              sampling_percentage: 5
+          - name: keep-slow-traces
+            type: latency
+            latency:
+              threshold_ms: 500
+          - name: rate-limit-successful
+            type: rate_limiting
+            rate_limiting:
+              spans_per_second: 100
 
       batch:
         timeout: 2s
