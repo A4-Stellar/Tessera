@@ -37,6 +37,9 @@ analysis:
   errorRateThreshold: 1.0
   # -- Maximum p95 latency in milliseconds before aborting.
   p95LatencyThresholdMs: 500
+  # -- Default p99 limit (seconds) for rwa_http_request_duration_seconds in the
+  # operator's canary analysis (`<fullname>-p99-latency`).
+  p99LatencyThresholdSeconds: "0.5"
   # -- How often to sample metrics during analysis.
   intervalSeconds: 30
   # -- Number of metric samples to collect per analysis run.

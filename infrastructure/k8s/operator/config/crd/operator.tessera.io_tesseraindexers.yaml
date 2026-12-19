@@ -76,6 +76,31 @@ spec:
                       type: integer
                     scaleDownCooldownSeconds:
                       type: integer
+                registryContractId:
+                  type: string
+                  description: Soroban registry contract watched for WASM upgrades and asset registrations.
+                autoDiscoverAssets:
+                  type: boolean
+                  description: Publish registered asset contracts to the indexer ConfigMap.
+                canaryRollout:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                    steps:
+                      type: array
+                      description: Canary traffic weights in percent; 100 is appended if missing.
+                      items:
+                        type: integer
+                        minimum: 1
+                        maximum: 100
+                    analysisTemplate:
+                      type: string
+                      description: Argo AnalysisTemplate run at every canary step.
+                    p99LatencyThresholdSeconds:
+                      type: string
+                      pattern: '^[0-9]+(\.[0-9]+)?$'
+                      description: p99 limit for rwa_http_request_duration_seconds passed to the analysis.
             status:
               type: object
               properties:
@@ -91,3 +116,51 @@ spec:
                   type: integer
                 lastMigrationHash:
                   type: string
+                observedRegistryWasmHash:
+                  type: string
+                discoveredAssets:
+                  type: array
+                  items:
+                    type: string
+                configHash:
+                  type: string
+                stableImage:
+                  type: string
+                stableConfigHash:
+                  type: string
+                rollout:
+                  type: object
+                  properties:
+                    revision:
+                      type: string
+                    image:
+                      type: string
+                    configHash:
+                      type: string
+                    step:
+                      type: integer
+                    weight:
+                      type: integer
+                    analysisRun:
+                      type: string
+                    phase:
+                      type: string
+                      enum: [Progressing, Succeeded, RolledBack]
+                    message:
+                      type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string
