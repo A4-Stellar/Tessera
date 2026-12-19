@@ -11,6 +11,7 @@ import { probeSorobanHealth, probeSorobanLatestLedger, probeSorobanContractEvent
 import { probeApiHealth, probeApiVersion, probeApiStats, probeApiAssets } from './probes/tesseraApi.js';
 import { evaluateIndexerGap } from './probes/gapDetector.js';
 import { dispatchAlert } from './alerting/notifier.js';
+import { buildRegionReport, pushRegionReport } from './reporting/regionReporter.js';
 
 export class SyntheticMonitor {
   /**
@@ -29,7 +30,8 @@ export class SyntheticMonitor {
    *   durationMs: number,
    *   allHealthy: boolean,
    *   results: Array<object>,
-   *   alertsTriggered: number
+   *   alertsTriggered: number,
+   *   regionReport?: { sent: boolean, status?: number, error?: string }
    * }>}
    */
   async runCycle() {
@@ -111,6 +113,18 @@ export class SyntheticMonitor {
       }
     }
 
+    // Phase 4: Push this region's view to the status page quorum (#92)
+    let regionReport;
+    if (this.config.region && this.config.statusPageIngestUrl) {
+      regionReport = await pushRegionReport(
+        this.config,
+        buildRegionReport(allProbeResults, { region: this.config.region })
+      );
+      if (!regionReport.sent) {
+        console.warn(`[Monitor] Region report for ${this.config.region} not delivered: ${regionReport.error}`);
+      }
+    }
+
     const durationMs = Date.now() - startTime;
     console.log(`[Monitor] Completed cycle in ${durationMs}ms - Status: ${allHealthy ? 'HEALTHY' : 'DEGRADED'}, Alerts: ${alertsTriggered}`);
 
@@ -119,7 +133,8 @@ export class SyntheticMonitor {
       durationMs,
       allHealthy,
       results: allProbeResults,
-      alertsTriggered
+      alertsTriggered,
+      ...(regionReport ? { regionReport } : {})
     };
   }
 }

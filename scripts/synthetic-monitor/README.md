@@ -66,6 +66,24 @@ View logs:
 docker compose logs -f
 ```
 
+### Multi-region quorum for the status page
+
+To stop one location's network blip from raising a false outage, run one
+instance per region and point them all at the status page:
+
+```bash
+PROBE_REGION=us-east      STATUS_PAGE_INGEST_URL=https://status.tessera.finance/api/probes STATUS_PROBE_INGEST_TOKEN=... docker compose up -d
+PROBE_REGION=eu-west      STATUS_PAGE_INGEST_URL=https://status.tessera.finance/api/probes STATUS_PROBE_INGEST_TOKEN=... docker compose up -d
+PROBE_REGION=ap-southeast STATUS_PAGE_INGEST_URL=https://status.tessera.finance/api/probes STATUS_PROBE_INGEST_TOKEN=... docker compose up -d
+```
+
+After each cycle the instance pushes a per-service report (`tessera-api`,
+`soroban-rpc`, including the latest ledger sequence) to the status page. A
+failing health probe counts as `outage` from that region; a failing secondary
+probe counts as `degraded`. The status page only reports an outage, and only
+notifies subscribers, when at least 2 of 3 regions report it in 2 consecutive
+probe windows. See `status-page/README.md`.
+
 ---
 
 ## ⚙️ Configuration Reference
@@ -85,3 +103,6 @@ docker compose logs -f
 | `RWA_DIVIDEND_ID` | *Testnet ID* | Dividend contract ID |
 | `RWA_COMPLIANCE_ID` | *Testnet ID* | Compliance contract ID |
 | `RWA_ASSET_TOKEN_ID` | *Testnet ID* | Asset Token contract ID |
+| `PROBE_REGION` | *None* | Region this instance probes from (e.g. `us-east`); enables status-page reporting |
+| `STATUS_PAGE_INGEST_URL` | *None* | Status page `POST /api/probes` URL |
+| `STATUS_PROBE_INGEST_TOKEN` | *None* | Shared bearer token for the status page ingest endpoint |

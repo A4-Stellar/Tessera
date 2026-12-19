@@ -40,7 +40,46 @@ TESSERA_DOCS_URL=https://tessera.finance
 
 # Public base URL for RSS feed links
 NEXT_PUBLIC_STATUS_URL=https://status.tessera.finance
+
+# Multi-region probe quorum (see below)
+STATUS_PROBE_INGEST_TOKEN=change-me
+# STATUS_PROBE_REGIONS=us-east,eu-west,ap-southeast
+# STATUS_PROBE_QUORUM=2
+# STATUS_PROBE_CONFIRM_WINDOWS=2
+# STATUS_PROBE_WINDOW_MS=300000
+# STATUS_PROBE_STALE_MS=600000
+# STATUS_PROBE_MAX_LEDGER_LAG=10
 ```
+
+## Multi-region probe quorum
+
+A single probe location can mistake its own ISP or egress problem for an
+outage. To avoid false outage banners and alerts, the synthetic monitors in
+`scripts/synthetic-monitor/` run in several regions (`us-east`, `eu-west`,
+`ap-southeast`) and push their results to `POST /api/probes`, authenticated
+with `Authorization: Bearer $STATUS_PROBE_INGEST_TOKEN`. Ingestion is off
+(503) when the token is not set.
+
+For each service the status page then applies these rules
+(`src/lib/quorum.ts`):
+
+- A service is `outage` only when **at least 2 of 3 regions** report `outage`
+  in **2 consecutive probe windows**. Each region's latest report inside a
+  window counts; a region that did not report does not count towards the
+  outage.
+- One failing region, or a quorum that has only held for one window, shows as
+  `degraded`.
+- Soroban RPC regions also report their latest ledger. A region more than
+  `STATUS_PROBE_MAX_LEDGER_LAG` ledgers behind the cross-region median shows as
+  `degraded`.
+- Webhook subscribers (`WEBHOOK_SUBSCRIBERS`) receive one `status_changed`
+  event when an outage is confirmed and one when it clears.
+- Without fresh region telemetry the page falls back to its own probe, but
+  never reports `outage` from it alone.
+
+Each service card shows the latency and status reported by every region.
+
+Tests: `npm test`.
 
 ## Build & Deploy
 

@@ -22,17 +22,41 @@ import {
   PersistenceStore,
   persistenceStore,
 } from "@/lib/monitor";
+import { loadQuorumConfig } from "@/lib/quorum";
+import {
+  applyQuorum,
+  evaluateRegionalServices,
+  type RegionalServiceResult,
+} from "@/lib/regional-status";
 
 export const runtime = "nodejs";
 // Never cache — always probe live
 export const revalidate = 0;
 export const dynamic = "force-dynamic";
 
-export async function GET(): Promise<NextResponse<StatusPayload & { uptime: ReturnType<typeof generateUptimeHistory>[] }>> {
+export async function GET(): Promise<
+  NextResponse<
+    Omit<StatusPayload, "services"> & {
+      services: RegionalServiceResult[];
+      uptime: ReturnType<typeof generateUptimeHistory>[];
+    }
+  >
+> {
   const probeStart = Date.now();
 
-  // Probe all services concurrently
-  const results = await Promise.all(MONITORED_SERVICES.map(probeEndpoint));
+  // Probe all services concurrently from this location
+  const localResults = await Promise.all(MONITORED_SERVICES.map(probeEndpoint));
+
+  // Combine with the multi-region quorum (#92). Only a confirmed regional
+  // outage reaches `outage`, and only a quorum transition notifies subscribers.
+  const quorumConfig = loadQuorumConfig();
+  const regional = await evaluateRegionalServices(
+    MONITORED_SERVICES.map((s) => s.id),
+    { config: quorumConfig },
+  );
+  const results = localResults.map((local) =>
+    applyQuorum(local, regional.get(local.id) ?? null, quorumConfig),
+  );
 
   const overall = computeOverallStatus(results);
 
@@ -112,7 +136,7 @@ export async function POST(request: Request): Promise<NextResponse<IncidentRecor
 export async function PATCH(
   request: Request,
   { params }: { params: { id: string } }
-): Promise<NextResponse<IncidentRecord>> {
+): Promise<NextResponse<IncidentRecord | { error: string }>> {
   const incidentId = params.id;
   const body = await request.json();
 
