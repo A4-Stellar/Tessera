@@ -74,6 +74,31 @@ impl fmt::Display for WalLsn {
     }
 }
 
+/// Hybrid logical clock used to order writes across regions without trusting
+/// wall-clock ordering alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridLogicalClock {
+    pub physical_micros: u64,
+    pub logical: u64,
+    pub node_id: String,
+}
+
+impl HybridLogicalClock {
+    pub fn merge(local: &Self, remote: &Self, wall_micros: u64, node_id: impl Into<String>) -> Self {
+        let physical_micros = wall_micros.max(local.physical_micros).max(remote.physical_micros);
+        let logical = match (
+            physical_micros == local.physical_micros,
+            physical_micros == remote.physical_micros,
+        ) {
+            (true, true) => local.logical.max(remote.logical).saturating_add(1),
+            (true, false) => local.logical.saturating_add(1),
+            (false, true) => remote.logical.saturating_add(1),
+            (false, false) => 0,
+        };
+        Self { physical_micros, logical, node_id: node_id.into() }
+    }
+}
+
 /// Row version vector & hybrid logical clock timestamp for conflict-free resolution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordMetadata {
@@ -81,6 +106,8 @@ pub struct RecordMetadata {
     pub table_name: String,
     pub version: u64,
     pub updated_at_micros: u64,
+    #[serde(default)]
+    pub hlc: Option<HybridLogicalClock>,
     pub origin_node_id: String,
     pub checksum: String,
 }
@@ -150,46 +177,41 @@ impl ConflictResolver {
         local_node: &DatabaseNode,
         remote_node: &DatabaseNode,
     ) -> ConflictResolutionResult {
-        let meta_local = local.metadata();
-        let meta_remote = remote.metadata();
-
         match self.strategy {
-            ConflictStrategy::LastWriteWins => {
-                if meta_remote.updated_at_micros > meta_local.updated_at_micros {
-                    ConflictResolutionResult {
-                        primary_key: meta_remote.primary_key.clone(),
-                        table_name: meta_remote.table_name.clone(),
-                        strategy_applied: ConflictStrategy::LastWriteWins,
-                        winner_origin: meta_remote.origin_node_id.clone(),
-                        winning_mutation: remote.clone(),
-                        superseded_origin: meta_local.origin_node_id.clone(),
-                        audit_log: format!(
-                            "Remote won by LWW: {}us > {}us",
-                            meta_remote.updated_at_micros, meta_local.updated_at_micros
-                        ),
-                    }
-                } else if meta_local.updated_at_micros > meta_remote.updated_at_micros {
-                    ConflictResolutionResult {
-                        primary_key: meta_local.primary_key.clone(),
-                        table_name: meta_local.table_name.clone(),
-                        strategy_applied: ConflictStrategy::LastWriteWins,
-                        winner_origin: meta_local.origin_node_id.clone(),
-                        winning_mutation: local.clone(),
-                        superseded_origin: meta_remote.origin_node_id.clone(),
-                        audit_log: format!(
-                            "Local won by LWW: {}us > {}us",
-                            meta_local.updated_at_micros, meta_remote.updated_at_micros
-                        ),
-                    }
-                } else {
-                    // Tie-breaker: Highest Node Priority
-                    self.resolve_by_priority(local, remote, local_node, remote_node)
-                }
-            }
+            ConflictStrategy::LastWriteWins => self.resolve_by_hlc(local, remote),
             ConflictStrategy::HighestNodePriority => {
                 self.resolve_by_priority(local, remote, local_node, remote_node)
             }
             ConflictStrategy::ColumnMerge => self.resolve_by_column_merge(local, remote),
+        }
+    }
+
+    fn resolve_by_hlc(
+        &self,
+        local: &ReplicationMutation,
+        remote: &ReplicationMutation,
+    ) -> ConflictResolutionResult {
+        let meta_local = local.metadata();
+        let meta_remote = remote.metadata();
+        let order_local = hlc_order(meta_local);
+        let order_remote = hlc_order(meta_remote);
+        let (winner, superseded, winning_mutation, winner_clock, superseded_clock) =
+            if order_remote > order_local {
+                (meta_remote, meta_local, remote, order_remote, order_local)
+            } else {
+                (meta_local, meta_remote, local, order_local, order_remote)
+            };
+        ConflictResolutionResult {
+            primary_key: winner.primary_key.clone(),
+            table_name: winner.table_name.clone(),
+            strategy_applied: ConflictStrategy::LastWriteWins,
+            winner_origin: winner.origin_node_id.clone(),
+            winning_mutation: winning_mutation.clone(),
+            superseded_origin: superseded.origin_node_id.clone(),
+            audit_log: format!(
+                "HLC winner {} {:?}; superseded {} {:?}",
+                winner.origin_node_id, winner_clock, superseded.origin_node_id, superseded_clock
+            ),
         }
     }
 
@@ -285,6 +307,51 @@ impl ConflictResolver {
             }
         }
     }
+}
+
+fn hlc_order(metadata: &RecordMetadata) -> (u64, u64, &str, &str) {
+    match metadata.hlc.as_ref() {
+        Some(clock) => (
+            clock.physical_micros,
+            clock.logical,
+            clock.node_id.as_str(),
+            metadata.origin_node_id.as_str(),
+        ),
+        None => (
+            metadata.updated_at_micros,
+            0,
+            metadata.origin_node_id.as_str(),
+            metadata.origin_node_id.as_str(),
+        ),
+    }
+}
+
+pub const HOT_TENANT_IOPS_THRESHOLD_PERCENT: u64 = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantShardIsolationRequest {
+    pub asset_id: String,
+    pub table_name: &'static str,
+}
+
+impl TenantShardIsolationRequest {
+    pub const SQL: &'static str =
+        "SELECT isolate_tenant_to_new_shard($1, $2, shard_transfer_mode := 'block_writes')";
+}
+
+pub fn hot_tenant_isolation_request(
+    asset_id: &str,
+    asset_write_iops: u64,
+    cluster_write_iops: u64,
+) -> Option<TenantShardIsolationRequest> {
+    if asset_id.is_empty()
+        || cluster_write_iops == 0
+        || u128::from(asset_write_iops) * 100
+            <= u128::from(cluster_write_iops) * u128::from(HOT_TENANT_IOPS_THRESHOLD_PERCENT)
+    {
+        return None;
+    }
+    Some(TenantShardIsolationRequest { asset_id: asset_id.into(), table_name: "analytics" })
 }
 
 /// Real-time multi-cloud replication latency stats.
@@ -452,7 +519,9 @@ impl ActiveActiveSyncCoordinator {
                 let verdict =
                     self.resolver
                         .resolve(existing_gcp, &mutation, &self.gcp_node, &self.aws_node);
-                self.record_store_gcp.insert(pk, verdict.winning_mutation);
+                self.record_store_gcp
+                    .insert(pk.clone(), verdict.winning_mutation.clone());
+                self.record_store_aws.insert(pk, verdict.winning_mutation);
             } else {
                 self.record_store_gcp.insert(pk, mutation);
             }
@@ -474,7 +543,9 @@ impl ActiveActiveSyncCoordinator {
                 let verdict =
                     self.resolver
                         .resolve(existing_aws, &mutation, &self.aws_node, &self.gcp_node);
-                self.record_store_aws.insert(pk, verdict.winning_mutation);
+                self.record_store_aws
+                    .insert(pk.clone(), verdict.winning_mutation.clone());
+                self.record_store_gcp.insert(pk, verdict.winning_mutation);
             } else {
                 self.record_store_aws.insert(pk, mutation);
             }
@@ -580,6 +651,7 @@ mod tests {
             table_name: "accounts".into(),
             version: 1,
             updated_at_micros: 1000,
+            hlc: Some(HybridLogicalClock { physical_micros: 1000, logical: 0, node_id: aws_node.id.clone() }),
             origin_node_id: aws_node.id.clone(),
             checksum: "chk_early".into(),
         };
@@ -595,6 +667,7 @@ mod tests {
             table_name: "accounts".into(),
             version: 2,
             updated_at_micros: 2000, // Newer timestamp
+            hlc: Some(HybridLogicalClock { physical_micros: 2000, logical: 0, node_id: gcp_node.id.clone() }),
             origin_node_id: gcp_node.id.clone(),
             checksum: "chk_late".into(),
         };
@@ -610,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conflict_resolution_tie_breaker_priority() {
+    fn test_conflict_resolution_tie_breaker_is_deterministic_hlc_order() {
         let resolver = ConflictResolver::new(ConflictStrategy::LastWriteWins);
         let aws_node = DatabaseNode::new_aws("aws-1", "aws.internal"); // priority 200
         let gcp_node = DatabaseNode::new_gcp("gcp-1", "gcp.internal"); // priority 100
@@ -620,6 +693,7 @@ mod tests {
             table_name: "accounts".into(),
             version: 1,
             updated_at_micros: 5000, // Identical timestamp
+            hlc: Some(HybridLogicalClock { physical_micros: 5000, logical: 2, node_id: aws_node.id.clone() }),
             origin_node_id: aws_node.id.clone(),
             checksum: "chk_aws".into(),
         };
@@ -633,6 +707,7 @@ mod tests {
             table_name: "accounts".into(),
             version: 1,
             updated_at_micros: 5000, // Identical timestamp
+            hlc: Some(HybridLogicalClock { physical_micros: 5000, logical: 1, node_id: gcp_node.id.clone() }),
             origin_node_id: gcp_node.id.clone(),
             checksum: "chk_gcp".into(),
         };
@@ -641,13 +716,71 @@ mod tests {
             columns: HashMap::new(),
         };
 
-        // When timestamps are tied, AWS (priority 200) wins over GCP (priority 100)
+        // A larger HLC logical counter wins even though wall clocks are tied.
         let verdict = resolver.resolve(&mut_gcp, &mut_aws, &gcp_node, &aws_node);
         assert_eq!(verdict.winner_origin, aws_node.id);
-        assert_eq!(
-            verdict.strategy_applied,
-            ConflictStrategy::HighestNodePriority
-        );
+        assert_eq!(verdict.strategy_applied, ConflictStrategy::LastWriteWins);
+    }
+
+    #[test]
+    fn test_concurrent_region_writes_converge_in_either_delivery_order() {
+        let aws_node = DatabaseNode::new_aws("aws-1", "aws.internal");
+        let gcp_node = DatabaseNode::new_gcp("gcp-1", "gcp.internal");
+        let make_mutation = |origin: &str, logical: u64, value: &str| {
+            let mut columns = HashMap::new();
+            columns.insert("value".into(), value.into());
+            ReplicationMutation::Update {
+                metadata: RecordMetadata {
+                    primary_key: "asset-7".into(),
+                    table_name: "analytics".into(),
+                    version: logical,
+                    updated_at_micros: 50_000,
+                    hlc: Some(HybridLogicalClock {
+                        physical_micros: 50_000,
+                        logical,
+                        node_id: origin.into(),
+                    }),
+                    origin_node_id: origin.into(),
+                    checksum: value.into(),
+                },
+                columns,
+            }
+        };
+        let aws_write = make_mutation("aws-1", 4, "aws");
+        let gcp_write = make_mutation("gcp-1", 5, "gcp");
+        let mut converged_winners = Vec::new();
+
+        for aws_first in [true, false] {
+            let mut coordinator = ActiveActiveSyncCoordinator::new(aws_node.clone(), gcp_node.clone());
+            if aws_first {
+                coordinator.apply_write_to_aws(aws_write.clone());
+                coordinator.apply_write_to_gcp(gcp_write.clone());
+            } else {
+                coordinator.apply_write_to_gcp(gcp_write.clone());
+                coordinator.apply_write_to_aws(aws_write.clone());
+            }
+            let aws_result = coordinator.record_store_aws.get("asset-7").unwrap();
+            let gcp_result = coordinator.record_store_gcp.get("asset-7").unwrap();
+            assert_eq!(aws_result, gcp_result);
+            converged_winners.push(aws_result.metadata().origin_node_id.clone());
+        }
+
+        assert_eq!(converged_winners, ["gcp-1", "gcp-1"]);
+    }
+
+    #[test]
+    fn test_hlc_merge_and_hot_tenant_isolation_threshold() {
+        let local = HybridLogicalClock { physical_micros: 10, logical: 3, node_id: "aws".into() };
+        let remote = HybridLogicalClock { physical_micros: 12, logical: 4, node_id: "gcp".into() };
+        let merged = HybridLogicalClock::merge(&local, &remote, 11, "aws");
+        assert_eq!(merged.physical_micros, 12);
+        assert_eq!(merged.logical, 5);
+
+        assert!(hot_tenant_isolation_request("ASSET-1", 20, 100).is_none());
+        let request = hot_tenant_isolation_request("ASSET-1", 21, 100).unwrap();
+        assert_eq!(request.table_name, "analytics");
+        assert_eq!(request.asset_id, "ASSET-1");
+        assert!(TenantShardIsolationRequest::SQL.contains("$1, $2"));
     }
 
     #[test]
@@ -692,6 +825,7 @@ mod tests {
                     table_name: "assets".into(),
                     version: 1,
                     updated_at_micros: 10000 + i,
+                    hlc: Some(HybridLogicalClock { physical_micros: 10000 + i, logical: 0, node_id: "aws-1".into() }),
                     origin_node_id: "aws-1".into(),
                     checksum: chk,
                 },

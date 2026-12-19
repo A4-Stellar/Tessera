@@ -234,6 +234,12 @@ function envList(value, fallback) {
  */
 export function resolveConfig(env = {}) {
   const bindings = env && typeof env === 'object' ? env : {};
+  let tenantTierLimits = { free: 60, starter: 300, pro: 1200, enterprise: 6000 };
+  try {
+    tenantTierLimits = { ...tenantTierLimits, ...JSON.parse(envString(bindings.TENANT_TIER_LIMITS_JSON) || '{}') };
+  } catch {
+    // Keep the conservative built-in tier limits if the optional override is malformed.
+  }
   return {
     originUrl: envString(bindings.ORIGIN_URL),
     allowedMethods: envList(bindings.ALLOWED_METHODS, DEFAULT_ALLOWED_METHODS).map((m) => m.toUpperCase()),
@@ -248,6 +254,7 @@ export function resolveConfig(env = {}) {
     rateLimitMax: envInt(bindings.RATE_LIMIT_MAX, 300),
     rateLimitWindowSeconds: envInt(bindings.RATE_LIMIT_WINDOW_SECONDS, 60),
     rateLimitFailOpen: envBool(bindings.RATE_LIMIT_FAIL_OPEN, true),
+    tenantTierLimits,
     cachePaths: envList(bindings.CACHE_PATHS, DEFAULT_CACHE_PATHS),
     cacheTtlSeconds: envInt(bindings.CACHE_TTL_SECONDS, 30),
     cacheStaleSeconds: envInt(bindings.CACHE_STALE_SECONDS, 120),
@@ -257,6 +264,12 @@ export function resolveConfig(env = {}) {
     jwtJwksUrl: envString(bindings.JWT_JWKS_URL),
     jwtIssuer: envString(bindings.JWT_ISSUER),
     jwtAudience: envString(bindings.JWT_AUDIENCE),
+    originShieldKeyId: envString(bindings.ORIGIN_SHIELD_KEY_ID),
+    originShieldSecret: envString(bindings.ORIGIN_SHIELD_SECRET),
+    originShieldRequired: envBool(bindings.ORIGIN_SHIELD_REQUIRED, false),
+    stellarTomlPublicKey: envString(bindings.STELLAR_TOML_PUBLIC_KEY),
+    stellarTomlCacheTtlSeconds: envInt(bindings.STELLAR_TOML_CACHE_TTL_SECONDS, 30),
+    stellarTomlStaleSeconds: envInt(bindings.STELLAR_TOML_STALE_SECONDS, 300),
     jwtRequiredPaths: envList(bindings.JWT_REQUIRED_PATHS, []),
     jwtClockSkewSeconds: envInt(bindings.JWT_CLOCK_SKEW_SECONDS, 30),
     jwtRequireExp: envBool(bindings.JWT_REQUIRE_EXP, true),
@@ -387,6 +400,28 @@ export function buildOriginHeaders(request, config, clientIp) {
   return forwarded;
 }
 
+/** Sign the origin request target so the API can reject direct-origin bypasses. */
+export async function createOriginShieldHeader(method, target, config, deps = {}) {
+  if (!config.originShieldKeyId || !config.originShieldSecret) return null;
+  const cryptoImpl = deps.crypto || globalThis.crypto;
+  const timestamp = Math.floor((deps.now ?? Date.now()) / 1000);
+  const url = new URL(target);
+  const pathAndQuery = `${url.pathname}${url.search}` || '/';
+  const message = `v1\n${config.originShieldKeyId}\n${timestamp}\n${method.toUpperCase()}\n${pathAndQuery}`;
+  const key = await cryptoImpl.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(config.originShieldSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = new Uint8Array(await cryptoImpl.subtle.sign('HMAC', key, new TextEncoder().encode(message)));
+  let binary = '';
+  for (const byte of signature) binary += String.fromCharCode(byte);
+  const encoded = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `v1.${config.originShieldKeyId}.${timestamp}.${encoded}`;
+}
+
 /* ------------------------------------------------------------------------- *
  * Injection & bot heuristics
  * ------------------------------------------------------------------------- */
@@ -488,6 +523,154 @@ export async function checkRateLimit(kv, key, config, now) {
 
   const after = slidingWindowEstimate(state.previous, state.current, elapsedRatio);
   return { allowed: true, limit, remaining: Math.max(0, Math.floor(limit - after)), reset };
+}
+
+const DEFAULT_TENANT_WINDOW_SECONDS = 60;
+
+/** Durable Object providing a strongly consistent sliding window per tenant. */
+export class TenantRateLimiter {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    if (request.method !== 'POST') return jsonResponse(405, { error: 'method_not_allowed' });
+    let payload;
+    try {
+      payload = await request.json();
+    } catch {
+      return jsonResponse(400, { error: 'invalid_rate_limit_request' });
+    }
+    if (!payload || typeof payload.tenantId !== 'string' || !payload.tenantId) {
+      return jsonResponse(400, { error: 'invalid_rate_limit_request' });
+    }
+
+    const config = resolveConfig(this.env);
+    const tier = String(payload.tier || 'free').toLowerCase();
+    let syncedLimit = 0;
+    if (this.env.TENANT_RATE_LIMITS_KV && typeof this.env.TENANT_RATE_LIMITS_KV.get === 'function') {
+      try {
+        const policy = await this.env.TENANT_RATE_LIMITS_KV.get(`tenant-rate-limit:${payload.tenantId}`, 'json');
+        syncedLimit = Number(policy && policy.windowLimit) || 0;
+      } catch {
+        syncedLimit = 0;
+      }
+    }
+    const limit = syncedLimit || Number(config.tenantTierLimits[tier]) || Number(config.tenantTierLimits.free) || 60;
+    const now = Number(payload.now) || Date.now();
+    const windowMs = DEFAULT_TENANT_WINDOW_SECONDS * 1000;
+    const window = Math.floor(now / windowMs) * windowMs;
+    const previousState = await this.state.storage.get('window');
+    const state = previousState && typeof previousState.current === 'number' && previousState.window === window
+      ? previousState
+      : {
+        window,
+        current: 0,
+        previous: previousState && previousState.window === window - windowMs ? previousState.current : 0,
+      };
+    const elapsedRatio = (now - window) / windowMs;
+    const estimate = state.previous * (1 - elapsedRatio) + state.current;
+    if (estimate >= limit) {
+      return jsonResponse(429, {
+        allowed: false,
+        limit,
+        remaining: 0,
+        reset: Math.floor((window + windowMs) / 1000),
+        retryAfter: Math.max(1, Math.ceil((window + windowMs - now) / 1000)),
+      });
+    }
+    state.current += 1;
+    await this.state.storage.put('window', state);
+    const after = state.previous * (1 - elapsedRatio) + state.current;
+    return jsonResponse(200, {
+      allowed: true,
+      limit,
+      remaining: Math.max(0, Math.floor(limit - after)),
+      reset: Math.floor((window + windowMs) / 1000),
+    });
+  }
+}
+
+const stellarTomlCache = new Map();
+
+function decodeBase64Url(value) {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+export async function verifyStellarTomlRecord(record, publicKey, cryptoImpl = globalThis.crypto) {
+  if (!record || typeof record.document !== 'string' || typeof record.signature !== 'string' || !publicKey) {
+    return false;
+  }
+  try {
+    const key = await cryptoImpl.subtle.importKey('raw', decodeBase64Url(publicKey), { name: 'Ed25519' }, false, ['verify']);
+    return cryptoImpl.subtle.verify(
+      { name: 'Ed25519' },
+      key,
+      decodeBase64Url(record.signature),
+      new TextEncoder().encode(record.document)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function serveStellarToml(env, ctx, config, deps) {
+  const cache = deps.stellarTomlCache || stellarTomlCache;
+  const now = deps.now ?? Date.now();
+  const cached = cache.get(config.stellarTomlPublicKey);
+  const ageSeconds = cached ? Math.max(0, (now - cached.fetchedAt) / 1000) : Infinity;
+  const freshSeconds = config.stellarTomlCacheTtlSeconds;
+  const staleSeconds = freshSeconds + config.stellarTomlStaleSeconds;
+  const respondWithDocument = (document, marker) => new Response(document, {
+    status: 200,
+    headers: {
+      'content-type': 'text/plain; charset=utf-8',
+      'cache-control': `public, max-age=${freshSeconds}, stale-while-revalidate=${config.stellarTomlStaleSeconds}`,
+      'x-edge-cache': marker,
+      'cf-cache-status': marker,
+    },
+  });
+  const revalidate = async () => {
+    const kv = env.RATE_LIMIT;
+    if (!kv || typeof kv.get !== 'function') throw new Error('stellar.toml KV binding is unavailable');
+    const record = await kv.get('stellar-toml', 'json');
+    if (!await verifyStellarTomlRecord(record, config.stellarTomlPublicKey, deps.crypto || globalThis.crypto)) {
+      throw new Error('stellar.toml signature verification failed');
+    }
+    cache.set(config.stellarTomlPublicKey, { document: record.document, fetchedAt: now });
+    return record.document;
+  };
+
+  if (cached && ageSeconds <= freshSeconds) return respondWithDocument(cached.document, 'HIT');
+  if (cached && ageSeconds <= staleSeconds) {
+    const refresh = revalidate().catch(() => undefined);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(refresh);
+    return respondWithDocument(cached.document, 'STALE');
+  }
+  try {
+    return respondWithDocument(await revalidate(), 'MISS');
+  } catch {
+    return jsonResponse(503, { error: 'stellar_toml_unavailable' });
+  }
+}
+
+async function checkTenantRateLimit(namespace, claims, config, now) {
+  if (!namespace || typeof namespace.idFromName !== 'function' || typeof namespace.get !== 'function') return null;
+  const tenantId = claims && (claims.tenant_id || claims.tenantId);
+  if (typeof tenantId !== 'string' || !tenantId) return null;
+  const tier = claims.tier || claims.subscription_tier || 'free';
+  const stub = namespace.get(namespace.idFromName(tenantId));
+  const response = await stub.fetch('https://tenant-rate-limit.internal/check', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ tenantId, tier, now }),
+  });
+  if (!response.ok && response.status !== 429) return null;
+  return response.json();
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1020,6 +1203,14 @@ async function fetchFromOrigin(request, env, config, deps) {
     headers: buildOriginHeaders(request, config, clientIp),
     redirect: 'manual',
   };
+  const shieldHeader = await createOriginShieldHeader(request.method, target, config, deps);
+  if (shieldHeader) init.headers.set('x-tessera-origin-shield', shieldHeader);
+  else if (config.originShieldRequired) {
+    return jsonResponse(503, {
+      error: 'origin_shield_misconfigured',
+      message: 'Origin shielding is required but its signing key is not configured.',
+    });
+  }
   const method = (request.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD' && request.body) {
     init.body = request.body;
@@ -1077,6 +1268,7 @@ export async function handleRequest(request, env = {}, ctx = {}, deps = {}) {
   }
 
   const url = new URL(request.url);
+  let jwtClaims = null;
 
   // 3. Injection and scanner heuristics.
   if (config.botProtection) {
@@ -1105,7 +1297,7 @@ export async function handleRequest(request, env = {}, ctx = {}, deps = {}) {
   const tokenRequired = isPathRequired(url.pathname, config.jwtRequiredPaths);
   if (token) {
     try {
-      await verifyJwt(token, config, edgeDeps);
+      jwtClaims = await verifyJwt(token, config, edgeDeps);
     } catch (error) {
       const status = error instanceof JwtError ? 401 : 500;
       return respond(
@@ -1122,6 +1314,26 @@ export async function handleRequest(request, env = {}, ctx = {}, deps = {}) {
         message: `A bearer token is required for ${url.pathname}.`,
       })
     );
+  }
+
+  if (url.pathname.startsWith('/v1/') && jwtClaims) {
+    try {
+      const tenantRate = await checkTenantRateLimit(env.TENANT_RATE_LIMITER, jwtClaims, config, edgeDeps.now);
+      if (tenantRate && !tenantRate.allowed) {
+        return respond(
+          jsonResponse(429, { error: 'tenant_rate_limited', message: 'Tenant request quota exceeded.' }, {
+            'Retry-After': String(tenantRate.retryAfter),
+          }),
+          {
+            'X-RateLimit-Limit': String(tenantRate.limit),
+            'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': String(tenantRate.reset),
+          }
+        );
+      }
+    } catch {
+      return respond(jsonResponse(503, { error: 'tenant_rate_limiter_unavailable' }));
+    }
   }
 
   // 5. Per-IP sliding-window rate limit.
@@ -1144,6 +1356,10 @@ export async function handleRequest(request, env = {}, ctx = {}, deps = {}) {
       ),
       rateHeaders
     );
+  }
+
+  if (url.pathname === '/.well-known/stellar.toml' && request.method === 'GET') {
+    return respond(await serveStellarToml(env, ctx, config, edgeDeps), rateHeaders);
   }
 
   // 6. Cache-first serving for the static read endpoints.

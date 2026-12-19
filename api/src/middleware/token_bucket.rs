@@ -6,6 +6,7 @@
 //! Each request spends one token.
 
 use async_trait::async_trait;
+use crate::indexer::cloudflare_invalidator::{CloudflareKvConfig, CloudflareKvInvalidator};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -194,6 +195,7 @@ pub struct TokenBucketState {
     tenant_limits: Option<PgPool>,
     tenant_pool_error: Option<String>,
     tenant_cache: DashMap<String, (Tier, Instant)>,
+    edge_limit_publisher: Option<CloudflareKvInvalidator>,
 }
 
 impl TokenBucketState {
@@ -210,6 +212,7 @@ impl TokenBucketState {
             tenant_limits: None,
             tenant_pool_error: None,
             tenant_cache: DashMap::new(),
+            edge_limit_publisher: CloudflareKvConfig::from_env().map(CloudflareKvInvalidator::new),
         }
         .with_tenant_pool()
     }
@@ -277,6 +280,7 @@ impl TokenBucketState {
             }
         }
         let Some(pool) = &self.tenant_limits else {
+            self.publish_edge_limit(tenant_id, self.default_tier).await;
             return Ok(self.default_tier);
         };
         let row = sqlx::query(
@@ -290,6 +294,7 @@ impl TokenBucketState {
         let Some(row) = row else {
             self.tenant_cache
                 .insert(tenant_id.to_string(), (self.default_tier, Instant::now()));
+            self.publish_edge_limit(tenant_id, self.default_tier).await;
             return Ok(self.default_tier);
         };
         let capacity = row
@@ -316,7 +321,19 @@ impl TokenBucketState {
         };
         self.tenant_cache
             .insert(tenant_id.to_string(), (tier, Instant::now()));
+        self.publish_edge_limit(tenant_id, tier).await;
         Ok(tier)
+    }
+
+    async fn publish_edge_limit(&self, tenant_id: &str, tier: Tier) {
+        if let Some(publisher) = &self.edge_limit_publisher {
+            if let Err(error) = publisher
+                .push_tenant_rate_limit(tenant_id, tier.capacity, tier.refill_per_second)
+                .await
+            {
+                tracing::warn!(%error, tenant_id, "could not sync tenant rate limit to Cloudflare KV");
+            }
+        }
     }
 }
 

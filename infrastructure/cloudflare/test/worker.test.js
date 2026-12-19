@@ -7,6 +7,7 @@ import {
   JwtError,
   buildOriginHeaders,
   checkRateLimit,
+  createOriginShieldHeader,
   detectInjection,
   emitLogpush,
   getBearerToken,
@@ -19,7 +20,9 @@ import {
   resolveClientIp,
   resolveConfig,
   slidingWindowEstimate,
+  TenantRateLimiter,
   validateHeaders,
+  verifyStellarTomlRecord,
   validateJwtClaims,
   verifyJwt,
 } from '../worker.js';
@@ -143,6 +146,14 @@ function originResponder(handler) {
   return { fetchImpl, calls };
 }
 
+function makeLimiterForPipeline(env = {}) {
+  const values = new Map();
+  return new TenantRateLimiter({ storage: {
+    get: async (key) => values.get(key),
+    put: async (key, value) => values.set(key, value),
+  } }, env);
+}
+
 /* ------------------------------------------------------------------------- *
  * Configuration
  * ------------------------------------------------------------------------- */
@@ -264,6 +275,16 @@ describe('buildOriginHeaders', () => {
     assert.equal(headers.get('x-forwarded-for'), '203.0.113.9');
     assert.equal(headers.get('x-real-ip'), '203.0.113.9');
     assert.equal(headers.get('x-tessera-edge'), 'tessera-edge-shield');
+  });
+});
+
+describe('origin shield signing', () => {
+  test('signs the method and exact origin path with the active key id', async () => {
+    const config = resolveConfig({ ORIGIN_SHIELD_KEY_ID: 'key-2', ORIGIN_SHIELD_SECRET: 's'.repeat(32) });
+    const header = await createOriginShieldHeader('POST', 'https://origin.example/v1/assets?id=7', config, {
+      now: 1_700_000_000_000,
+    });
+    assert.match(header, /^v1\.key-2\.1700000000\.[A-Za-z0-9_-]+$/);
   });
 });
 
@@ -398,6 +419,91 @@ describe('checkRateLimit', () => {
     const result = await checkRateLimit(undefined, 'rl:1.2.3.4', strict, T0);
     assert.equal(result.allowed, false);
     assert.equal(result.retryAfter, strict.rateLimitWindowSeconds);
+  });
+});
+
+describe('TenantRateLimiter Durable Object', () => {
+  function makeLimiter(env = {}) {
+    const values = new Map();
+    const state = { storage: {
+      get: async (key) => values.get(key),
+      put: async (key, value) => values.set(key, value),
+    } };
+    return new TenantRateLimiter(state, env);
+  }
+
+  test('enforces tier caps with independent per-tenant windows', async () => {
+    const config = { TENANT_TIER_LIMITS_JSON: '{"free":1,"enterprise":2}' };
+    const free = makeLimiter(config);
+    const enterprise = makeLimiter(config);
+    const check = (limiter, tenantId, tier) => limiter.fetch(new Request('https://do/check', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId, tier, now: 1_700_000_000_000 }),
+    }));
+
+    assert.equal((await check(free, 'tenant-a', 'free')).status, 200);
+    assert.equal((await check(free, 'tenant-a', 'free')).status, 429);
+    assert.equal((await check(enterprise, 'tenant-b', 'enterprise')).status, 200);
+    assert.equal((await check(enterprise, 'tenant-b', 'enterprise')).status, 200);
+    assert.equal((await check(enterprise, 'tenant-b', 'enterprise')).status, 429);
+  });
+
+  test('uses the synchronized API tenant policy from KV', async () => {
+    const policyKv = new FakeKv();
+    await policyKv.put('tenant-rate-limit:tenant-db', JSON.stringify({ windowLimit: 1 }));
+    const values = new Map();
+    const limiter = new TenantRateLimiter({ storage: {
+      get: async (key) => values.get(key),
+      put: async (key, value) => values.set(key, value),
+    } }, { TENANT_RATE_LIMITS_KV: policyKv, TENANT_TIER_LIMITS_JSON: '{"pro":100}' });
+    const check = () => limiter.fetch(new Request('https://do/check', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId: 'tenant-db', tier: 'pro', now: 1_700_000_000_000 }),
+    }));
+    assert.equal((await check()).status, 200);
+    assert.equal((await check()).status, 429);
+  });
+});
+
+describe('signed Stellar TOML at the edge', () => {
+  async function signedFixture(document) {
+    const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+    const publicKey = base64UrlEncodeBytes(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+    const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(document)));
+    return {
+      publicKey,
+      record: { document, signature: base64UrlEncodeBytes(signature) },
+    };
+  }
+
+  test('verifies Ed25519 updates and rejects modified documents', async () => {
+    const { publicKey, record } = await signedFixture('SIGNING_KEY=GTEST\n');
+    assert.equal(await verifyStellarTomlRecord(record, publicKey), true);
+    assert.equal(await verifyStellarTomlRecord({ ...record, document: 'SIGNING_KEY=GOTHER\n' }, publicKey), false);
+  });
+
+  test('serves verified KV content and stale content while revalidating', async () => {
+    const now = 1_700_000_000_000;
+    const { publicKey, record } = await signedFixture('SIGNING_KEY=GUPDATED\n');
+    const kv = new FakeKv();
+    await kv.put('stellar-toml', JSON.stringify(record));
+    const cache = new Map();
+    const env = edgeEnv({ STELLAR_TOML_PUBLIC_KEY: publicKey });
+    env.RATE_LIMIT = kv;
+    const deps = { now, stellarTomlCache: cache };
+    const ctx = { waitUntil: (promise) => background.push(promise) };
+    const background = [];
+
+    const miss = await handleRequest(new Request('https://edge.tessera.xyz/.well-known/stellar.toml'), env, {}, deps);
+    assert.equal(miss.headers.get('cf-cache-status'), 'MISS');
+    assert.equal(await miss.text(), record.document);
+
+    cache.set(publicKey, { document: 'SIGNING_KEY=GSTALE\n', fetchedAt: now - 60_000 });
+    const stale = await handleRequest(new Request('https://edge.tessera.xyz/.well-known/stellar.toml'), env, ctx, deps);
+    assert.equal(stale.headers.get('cf-cache-status'), 'STALE');
+    assert.equal(await stale.text(), 'SIGNING_KEY=GSTALE\n');
+    await Promise.all(background);
+    assert.equal(cache.get(publicKey).document, record.document);
   });
 });
 
@@ -935,6 +1041,62 @@ describe('handleRequest pipeline', () => {
     assert.ok(Number(third.headers.get('retry-after')) >= 1);
     const body = await third.json();
     assert.equal(body.error, 'rate_limited');
+  });
+
+  test('injects the origin-shield signature before proxying', async () => {
+    const env = edgeEnv({ ORIGIN_SHIELD_KEY_ID: 'active', ORIGIN_SHIELD_SECRET: 's'.repeat(32) });
+    let originShield;
+    const response = await handleRequest(
+      new Request('https://edge.tessera.xyz/v1/assets?asset_type=equity'),
+      env,
+      {},
+      {
+        now,
+        fetch: async (request) => {
+          originShield = request.headers.get('x-tessera-origin-shield');
+          return new Response('{}');
+        },
+      }
+    );
+    assert.equal(response.status, 200);
+    assert.match(originShield, /^v1\.active\./);
+  });
+
+  test('uses the verified JWT tenant and tier for Durable Object limits', async () => {
+    const tierLimits = '{"free":1}';
+    const tenantLimiter = makeLimiterForPipeline({ TENANT_TIER_LIMITS_JSON: tierLimits });
+    const env = edgeEnv({
+      JWT_SECRET: 'tenant-secret',
+      TENANT_TIER_LIMITS_JSON: tierLimits,
+      TENANT_RATE_LIMITER: {
+        idFromName: (name) => name,
+        get: () => ({ fetch: (url, init) => tenantLimiter.fetch(new Request(url, init)) }),
+      },
+    });
+    const token = await signJwt(
+      { tenant_id: 'tenant-pipeline', tier: 'free', exp: Math.floor(now / 1000) + 3600 },
+      { alg: 'HS256', secret: 'tenant-secret' }
+    );
+    const makeRequest = () => new Request('https://edge.tessera.xyz/v1/assets', {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const deps = { now, fetch: originResponder().fetchImpl };
+
+    assert.equal((await handleRequest(makeRequest(), env, {}, deps)).status, 200);
+    const limited = await handleRequest(makeRequest(), env, {}, deps);
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).error, 'tenant_rate_limited');
+  });
+
+  test('fails closed when origin shielding is required without a key', async () => {
+    const response = await handleRequest(
+      new Request('https://edge.tessera.xyz/health'),
+      edgeEnv({ ORIGIN_SHIELD_REQUIRED: 'true' }),
+      {},
+      { now, fetch: originResponder().fetchImpl }
+    );
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'origin_shield_misconfigured');
   });
 
   test('requires a bearer token on configured protected paths', async () => {

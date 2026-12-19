@@ -438,6 +438,9 @@ pub fn router(state: AppState) -> Router {
         // Outermost: scrub PII from every JSON/text response (issue #103).
         .layer(middleware::from_fn(
             crate::middleware::pii_scrubber::pii_scrub_middleware,
+        ))
+        .layer(middleware::from_fn(
+            crate::security::vault::origin_shield_middleware,
         ));
 
     if std::env::var("RWA_ENABLE_API_DOCS")
