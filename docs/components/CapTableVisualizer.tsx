@@ -107,6 +107,8 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
   }, [compliance]);
 
   const activeData = view === "distribution" ? distributionData : jurisdictionData;
+  // The tab panel only exists once data has loaded; tabs must not reference it before then.
+  const panelVisible = !loading && !error && activeData.length > 0;
   const chartLabel =
     view === "distribution"
       ? `Token distribution across ${distributionData.length} holder groups for asset ${assetId}`
@@ -131,7 +133,7 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
           type="button"
           role="tab"
           aria-selected={view === "distribution"}
-          aria-controls="cap-table-panel"
+          aria-controls={panelVisible ? "cap-table-panel" : undefined}
           tabIndex={view === "distribution" ? 0 : -1}
           onClick={() => setView("distribution")}
           onKeyDown={handleTabKeyDown}
@@ -148,7 +150,7 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
           type="button"
           role="tab"
           aria-selected={view === "jurisdictions"}
-          aria-controls="cap-table-panel"
+          aria-controls={panelVisible ? "cap-table-panel" : undefined}
           tabIndex={view === "jurisdictions" ? 0 : -1}
           onClick={() => setView("jurisdictions")}
           onKeyDown={handleTabKeyDown}
@@ -171,7 +173,7 @@ export function CapTableVisualizer({ assetId, apiBaseUrl, topHolderCount = 6 }: 
         )}
       </div>
 
-      {!loading && !error && activeData.length > 0 && (
+      {panelVisible && (
         <div
           id="cap-table-panel"
           role="tabpanel"

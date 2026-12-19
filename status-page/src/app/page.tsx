@@ -6,13 +6,15 @@ import { UptimeGraph } from "@/components/UptimeGraph";
 import { IncidentBanner, IncidentHistory } from "@/components/IncidentBanner";
 import { SubscribeModal } from "@/components/SubscribeModal";
 import { formatLatency } from "@/lib/monitor";
-import type { StatusPayload, UptimeRecord, ServiceResult, IncidentRecord } from "@/lib/monitor";
+import type { StatusPayload, UptimeRecord, IncidentRecord } from "@/lib/monitor";
+import type { RegionalServiceResult } from "@/lib/regional-status";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-type ApiStatusResponse = StatusPayload & {
+type ApiStatusResponse = Omit<StatusPayload, "services"> & {
+  services: RegionalServiceResult[];
   probe_duration_ms: number;
   uptime: UptimeRecord[];
 };
@@ -47,6 +49,66 @@ const EXAMPLE_INCIDENTS: IncidentRecord[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Per-region breakdown (#92)
+// ---------------------------------------------------------------------------
+
+const REGION_STATUS_DOT: Record<string, string> = {
+  operational: "bg-green-500",
+  degraded: "bg-amber-500",
+  outage: "bg-red-500",
+  maintenance: "bg-blue-500",
+  unknown: "bg-gray-600",
+};
+
+function RegionBreakdown({ service }: { service: RegionalServiceResult }) {
+  const { regions, quorum } = service;
+  if (!regions || regions.length === 0 || quorum.mode !== "regional") {
+    return (
+      <p className="mt-3 text-xs text-gray-500">
+        Single-location probe — an outage needs {quorum.required_regions} regions to agree
+        before it is reported.
+      </p>
+    );
+  }
+
+  return (
+    <div className="mt-4">
+      <div className="flex items-center justify-between mb-2">
+        <h3 className="text-xs font-medium text-gray-400">Latency by region</h3>
+        <span className="text-xs text-gray-500">
+          {quorum.outage_regions.length > 0 && !quorum.confirmed_outage
+            ? `${quorum.outage_regions.length}/${quorum.required_regions} regions failing — awaiting quorum`
+            : `${quorum.reporting_regions} of ${regions.length} regions reporting`}
+        </span>
+      </div>
+      <ul className="grid grid-cols-1 sm:grid-cols-3 gap-2" aria-label={`${service.name} latency by region`}>
+        {regions.map((region) => (
+          <li
+            key={region.region}
+            className="flex items-center justify-between rounded-lg bg-gray-950/60 border border-gray-800 px-3 py-2"
+          >
+            <span className="flex items-center gap-2 text-xs text-gray-300">
+              <span
+                className={`h-2 w-2 rounded-full ${REGION_STATUS_DOT[region.status] ?? REGION_STATUS_DOT.unknown}`}
+                aria-hidden="true"
+              />
+              {region.region}
+              <span className="sr-only">: {region.stale ? "no recent data" : region.status}</span>
+            </span>
+            <span
+              className="text-xs tabular-nums text-gray-400"
+              title={region.error ?? (region.checked_at ? `Checked ${region.checked_at}` : undefined)}
+            >
+              {region.stale ? "no data" : formatLatency(region.latency_ms)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Service card
 // ---------------------------------------------------------------------------
 
@@ -54,7 +116,7 @@ function ServiceCard({
   service,
   uptimeRecord,
 }: {
-  service: ServiceResult;
+  service: RegionalServiceResult;
   uptimeRecord: UptimeRecord | undefined;
 }) {
   return (
@@ -95,6 +157,8 @@ function ServiceCard({
       {uptimeRecord && (
         <UptimeGraph uptimeRecord={uptimeRecord} serviceName={service.name} />
       )}
+
+      <RegionBreakdown service={service} />
 
       {service.error && (
         <p className="mt-2 text-xs text-red-400 font-mono truncate" title={service.error}>

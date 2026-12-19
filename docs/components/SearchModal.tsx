@@ -3,6 +3,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { initSearch, search, SearchDocument } from '../lib/search';
+import { useDialogFocus } from '@/hooks/useDialogFocus';
 
 export default function SearchModal() {
   const [isOpen, setIsOpen] = useState(false);
@@ -10,7 +11,11 @@ export default function SearchModal() {
   const [results, setResults] = useState<SearchDocument[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
+
+  // Keep Tab inside the dialog and return focus to where it was on close.
+  useDialogFocus(dialogRef, isOpen, () => setIsOpen(false), { initialFocus: inputRef });
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -82,6 +87,7 @@ export default function SearchModal() {
         onClick={() => setIsOpen(false)}
       />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Search documentation"
@@ -96,6 +102,7 @@ export default function SearchModal() {
             type="text"
             className="w-full bg-transparent border-0 focus:ring-0 text-gray-900 dark:text-white placeholder-gray-400 outline-none"
             placeholder="Search documentation..."
+            aria-label="Search documentation"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}

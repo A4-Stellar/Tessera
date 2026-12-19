@@ -46,16 +46,31 @@ type K8sClient interface {
 // IndexerReconciler manages the lifecycle of TesseraIndexer clusters.
 type IndexerReconciler struct {
 	Client K8sClient
+	// Registry watches the Soroban registry contract (optional).
+	Registry RegistryWatcher
+	// Resources manages ConfigMaps, PVCs and leases (optional; enables the finalizer).
+	Resources ClusterResources
+	// Rollouts drives canary rollouts (optional).
+	Rollouts RolloutManager
 }
 
 // NewIndexerReconciler constructs a reconciler.
-func NewIndexerReconciler(client K8sClient) *IndexerReconciler {
-	return &IndexerReconciler{Client: client}
+func NewIndexerReconciler(client K8sClient, opts ...ReconcilerOption) *IndexerReconciler {
+	r := &IndexerReconciler{Client: client}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
 // Reconcile executes the state reconciliation loop for TesseraIndexer.
 func (r *IndexerReconciler) Reconcile(ctx context.Context, indexer *v1alpha1.TesseraIndexer) (ReconcileResult, error) {
 	now := time.Now().UTC()
+
+	// 0. Finalizer: clean up PVCs, leases and the ConfigMap on deletion.
+	if deleting, res, err := r.handleDeletion(ctx, indexer); deleting {
+		return res, err
+	}
 
 	// 1. Preflight Database Schema Migration Check
 	migration := indexer.Spec.DatabaseMigration
@@ -94,9 +109,18 @@ func (r *IndexerReconciler) Reconcile(ctx context.Context, indexer *v1alpha1.Tes
 		}
 	}
 
-	// 2. Deployment Image & Rolling Update Reconciliation
-	if err := r.Client.UpdateDeploymentImage(ctx, indexer.ObjectMeta.Namespace, indexer.ObjectMeta.Name, indexer.Spec.Image); err != nil {
-		return ReconcileResult{Requeue: true}, err
+	// 2a. Soroban registry watch: detect contract upgrades and keep the
+	// indexer ConfigMap in sync, repairing drift.
+	if err := r.reconcileRegistry(ctx, indexer); err != nil {
+		return ReconcileResult{RequeueAfter: 15 * time.Second}, err
+	}
+
+	// 2b. Deployment Image & Rolling Update Reconciliation (canary when enabled)
+	if res, err := r.reconcileWorkload(ctx, indexer); res != nil || err != nil {
+		if res == nil {
+			res = &ReconcileResult{Requeue: true}
+		}
+		return *res, err
 	}
 
 	// 3. Collect Cluster Metrics & Evaluate Autoscaling

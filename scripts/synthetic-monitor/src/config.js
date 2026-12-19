@@ -45,6 +45,12 @@ export function loadConfig(env = process.env) {
     maxLedgerAgeSeconds,
     maxSnapshotAgeSeconds,
 
+    // Multi-region status quorum (#92): the region this deployment probes
+    // from, and where to push results for the status page to aggregate.
+    region: (env.PROBE_REGION || '').trim(),
+    statusPageIngestUrl: env.STATUS_PAGE_INGEST_URL || '',
+    statusPageIngestToken: env.STATUS_PROBE_INGEST_TOKEN || '',
+
     // Webhook Alerting
     discordWebhookUrl: env.DISCORD_WEBHOOK_URL || '',
     telegramBotToken: env.TELEGRAM_BOT_TOKEN || '',

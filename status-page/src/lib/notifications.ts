@@ -5,7 +5,7 @@
  * notification payloads for downstream delivery.
  */
 
-import type { IncidentRecord, WebhookSubscriber, EmailSubscriber } from "./monitor";
+import type { IncidentRecord, ServiceStatus, WebhookSubscriber, EmailSubscriber } from "./monitor";
 
 // ---------------------------------------------------------------------------
 // Webhook notifications
@@ -17,6 +17,30 @@ export interface WebhookPayload {
   service_ids?: string[];
   timestamp: string;
   source: "tessera-status-page";
+  /** Present when the event comes from the multi-region quorum (#92). */
+  quorum?: {
+    transition: "outage_confirmed" | "outage_cleared";
+    status: ServiceStatus;
+    outage_regions: string[];
+    consecutive_outage_windows: number;
+  };
+}
+
+/**
+ * Webhook subscribers configured through `WEBHOOK_SUBSCRIBERS`
+ * (comma-separated URLs). They receive every event type.
+ */
+export function webhookSubscribersFromEnv(
+  env: Record<string, string | undefined> = process.env
+): WebhookSubscriber[] {
+  return (env.WEBHOOK_SUBSCRIBERS ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean)
+    .map((url) => ({
+      url,
+      events: ["incident_created", "incident_updated", "status_changed"],
+    }));
 }
 
 /**

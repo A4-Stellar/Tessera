@@ -32,6 +32,7 @@ export interface ServiceResult {
   checked_at: string;
   /** Optional error message for failed probes. */
   error?: string;
+}
 
 export interface StatusPayload {
   overall: OverallStatus;

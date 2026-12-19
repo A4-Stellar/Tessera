@@ -1,8 +1,10 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Suspense } from "react";
 import { notFound } from "next/navigation";
+import "../globals.css";
 import { LOCALES, type Locale, getLocaleDirection } from "@/lib/i18n";
 import { DocHeader } from "@/components/DocHeader";
+import { ServiceWorkerRegister } from "@/components/ServiceWorkerRegister";
 import { SITE_URL } from "@/lib/site";
 
 interface LangLayoutProps {
@@ -52,8 +54,27 @@ export async function generateMetadata({ params }: LangLayoutProps): Promise<Met
         LOCALES.map((l) => [l, `${SITE_URL}/${l}`])
       ),
     },
+    manifest: "/manifest.webmanifest",
+    appleWebApp: {
+      capable: true,
+      statusBarStyle: "black-translucent",
+      title: "Tessera Docs",
+    },
+    icons: {
+      icon: [
+        { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+        { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+      ],
+      apple: [{ url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" }],
+    },
   };
 }
+
+export const viewport: Viewport = {
+  themeColor: "#10b981",
+  width: "device-width",
+  initialScale: 1,
+};
 
 export async function generateStaticParams() {
   return LOCALES.map((locale) => ({ lang: locale }));
@@ -91,6 +112,7 @@ export default async function LangLayout({ children, params }: LangLayoutProps) 
           <DocHeader />
         </Suspense>
         {children}
+        <ServiceWorkerRegister />
       </body>
     </html>
   );

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import { useDialogFocus } from "@/hooks/useDialogFocus";
 
 interface IdentityProvider {
   role: string;
@@ -45,18 +46,8 @@ export function AccountRecoveryModal({
     }
   }, [isOpen]);
 
-  // Trap focus and close on Escape
-  useEffect(() => {
-    if (!isOpen) return;
-
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  // Move focus in, trap Tab, close on Escape and restore focus on close.
+  useDialogFocus(modalRef, isOpen, onClose);
 
   // Step 1: Query registered signers and identities for address
   async function handleLookupAccount(e: React.FormEvent) {
@@ -181,7 +172,7 @@ export function AccountRecoveryModal({
         </div>
 
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs">
+          <div role="alert" className="mb-4 p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs">
             {error}
           </div>
         )}
