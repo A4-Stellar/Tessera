@@ -25,12 +25,46 @@ pub enum Tranche {
 }
 
 #[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuctionPhase {
+    None = 0,
+    Active = 1,
+    Completed = 2,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DutchAuction {
+    pub start_price: i128,
+    pub end_price: i128,
+    pub start_time: u64,
+    pub end_time: u64,
+    pub collateral_held: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrancheMetadata {
+    pub target_yield_bps: i128,
+    pub attachment_point: i128,
+    pub detachment_point: i128,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    ComplianceAddress,
     SeniorOwed,
     MezzanineOwed,
     EquityOwed,
+    SeniorMetadata,
+    MezzanineMetadata,
+    EquityMetadata,
+    DutchAuction,
+    LastDelinquencyTime,
+    GracePeriodLedgers,
+    VaultsAddress,
 }
 
 /// Declared errors.
@@ -50,6 +84,11 @@ pub enum Error {
     InvalidAmount = 4,
     /// Accruing would push a tranche past the `i128` ceiling.
     Overflow = 5,
+    ComplianceCheckFailed = 6,
+    AuctionNotActive = 7,
+    AuctionAlreadyActive = 8,
+    InvalidAuctionParams = 9,
+    InsufficientCollateral = 10,
 }
 
 #[contract]
@@ -262,5 +301,178 @@ impl DebtTokenAmortization {
         Self::senior_owed(env.clone())
             .saturating_add(Self::mezzanine_owed(env.clone()))
             .saturating_add(Self::equity_owed(env))
+    }
+
+    // ---- Tranche metadata configuration ----
+    pub fn set_tranche_metadata(
+        env: Env,
+        admin: Address,
+        tranche: Tranche,
+        target_yield_bps: i128,
+        attachment_point: i128,
+        detachment_point: i128,
+    ) {
+        Self::require_admin(&env, &admin);
+        let metadata = TrancheMetadata {
+            target_yield_bps,
+            attachment_point,
+            detachment_point,
+        };
+        let key = match tranche {
+            Tranche::Senior => DataKey::SeniorMetadata,
+            Tranche::Mezzanine => DataKey::MezzanineMetadata,
+            Tranche::Equity => DataKey::EquityMetadata,
+        };
+        env.storage().instance().set(&key, &metadata);
+        env.events()
+            .publish((Symbol::new(&env, "tranche_metadata_set"), tranche), ());
+    }
+
+    pub fn get_tranche_metadata(env: Env, tranche: Tranche) -> Option<TrancheMetadata> {
+        let key = match tranche {
+            Tranche::Senior => DataKey::SeniorMetadata,
+            Tranche::Mezzanine => DataKey::MezzanineMetadata,
+            Tranche::Equity => DataKey::EquityMetadata,
+        };
+        env.storage().instance().get(&key)
+    }
+
+    // ---- Dutch auction for distressed debt sale ----
+    pub fn start_dutch_auction(
+        env: Env,
+        admin: Address,
+        start_price: i128,
+        end_price: i128,
+        duration_seconds: u64,
+        collateral: i128,
+    ) {
+        Self::require_admin(&env, &admin);
+        if start_price <= 0 || end_price < 0 || duration_seconds == 0 || collateral <= 0 {
+            panic_with_error!(env, Error::InvalidAuctionParams);
+        }
+
+        let current_auction: Option<DutchAuction> = env.storage().instance().get(&DataKey::DutchAuction);
+        if current_auction.is_some() {
+            panic_with_error!(env, Error::AuctionAlreadyActive);
+        }
+
+        let now = env.ledger().timestamp();
+        let auction = DutchAuction {
+            start_price,
+            end_price,
+            start_time: now,
+            end_time: now.saturating_add(duration_seconds),
+            collateral_held: collateral,
+        };
+
+        env.storage().instance().set(&DataKey::DutchAuction, &auction);
+        env.events()
+            .publish((Symbol::new(&env, "auction_started"),), (start_price, end_price, duration_seconds));
+    }
+
+    pub fn get_auction_price(env: Env) -> Option<i128> {
+        let auction: Option<DutchAuction> = env.storage().instance().get(&DataKey::DutchAuction);
+        auction.and_then(|a| {
+            let now = env.ledger().timestamp();
+            if now > a.end_time {
+                None
+            } else if now < a.start_time {
+                Some(a.start_price)
+            } else {
+                let elapsed = now.saturating_sub(a.start_time);
+                let duration = a.end_time.saturating_sub(a.start_time);
+                if duration == 0 {
+                    Some(a.end_price)
+                } else {
+                    let price_range = a.start_price.saturating_sub(a.end_price);
+                    let price_decay = (price_range as u128)
+                        .saturating_mul(elapsed as u128)
+                        .saturating_div(duration as u128) as i128;
+                    Some(a.start_price.saturating_sub(price_decay))
+                }
+            }
+        })
+    }
+
+    pub fn complete_dutch_auction(env: Env, admin: Address) {
+        Self::require_admin(&env, &admin);
+        let auction: Option<DutchAuction> = env.storage().instance().get(&DataKey::DutchAuction);
+        if auction.is_none() {
+            panic_with_error!(env, Error::AuctionNotActive);
+        }
+        env.storage().instance().remove(&DataKey::DutchAuction);
+        env.events()
+            .publish((Symbol::new(&env, "auction_completed"),), ());
+    }
+
+    // ---- Default trigger with delinquency tracking ----
+    pub fn set_grace_period(env: Env, admin: Address, grace_period_ledgers: u32) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::GracePeriodLedgers, &grace_period_ledgers);
+        env.events()
+            .publish((Symbol::new(&env, "grace_period_set"),), grace_period_ledgers);
+    }
+
+    pub fn trigger_default_auction(
+        env: Env,
+        admin: Address,
+        start_price: i128,
+        end_price: i128,
+        duration_seconds: u64,
+    ) {
+        Self::require_admin(&env, &admin);
+        let total = Self::total_owed(env.clone());
+        if total <= 0 {
+            panic_with_error!(env, Error::InvalidAmount);
+        }
+
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&DataKey::LastDelinquencyTime, &now);
+
+        Self::start_dutch_auction(env.clone(), admin, start_price, end_price, duration_seconds, total);
+        env.events()
+            .publish((Symbol::new(&env, "default_auction_triggered"),), ());
+    }
+
+    // ---- Compliance checking for tranche transfers ----
+    pub fn set_compliance_contract(env: Env, admin: Address, compliance: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::ComplianceAddress, &compliance);
+        env.events()
+            .publish((Symbol::new(&env, "compliance_contract_set"),), ());
+    }
+
+    pub fn verify_tranche_transfer_allowed(
+        env: Env,
+        from: Address,
+        to: Address,
+        _tranche: Tranche,
+    ) -> bool {
+        let compliance: Option<Address> = env.storage().instance().get(&DataKey::ComplianceAddress);
+        if let Some(comp) = compliance {
+            // Both parties must be approved by the compliance contract.
+            let allowed = |who: &Address| -> bool {
+                let args: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::IntoVal::into_val(&(who.clone(),), &env);
+                env.invoke_contract(&comp, &Symbol::new(&env, "is_allowed"), args)
+            };
+            allowed(&from) && allowed(&to)
+        } else {
+            true
+        }
+    }
+
+    pub fn set_vaults_address(env: Env, admin: Address, vaults: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::VaultsAddress, &vaults);
+        env.events()
+            .publish((Symbol::new(&env, "vaults_address_set"),), ());
     }
 }

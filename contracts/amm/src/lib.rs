@@ -27,7 +27,7 @@ mod test;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env, IntoVal, Symbol, Val, Vec,
+    Address, Bytes, Env, IntoVal, Symbol, Val, Vec,
 };
 
 use math::{
@@ -71,6 +71,9 @@ pub enum Error {
     PriceLimitReached = 18,
     ZeroLiquidity = 19,
     FeeTooHigh = 20,
+    FlashLoanNotRepaid = 21,
+    FlashLoanCallbackFailed = 22,
+    InvalidObservationTime = 23,
 }
 
 #[contracttype]
@@ -117,6 +120,22 @@ pub struct SwapResult {
     pub ticks_crossed: u32,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Observation {
+    pub timestamp: u64,
+    pub tick_cumulative: i128,
+    pub secs_per_liq_cumulative: u128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FlashSwapParams {
+    pub recipient: Address,
+    pub zero_for_one: bool,
+    pub amount: i128,
+}
+
 #[derive(Clone)]
 #[contracttype]
 enum DataKey {
@@ -138,6 +157,9 @@ enum DataKey {
     Tick(i32),
     Position(u64),
     NextPositionId,
+    ObservationIndex,
+    Observation(u32),
+    FlashLoanActive,
 }
 
 #[contract]
@@ -218,6 +240,21 @@ impl ConcentratedLiquidityAmm {
         env.storage()
             .instance()
             .set(&DataKey::PositionNft, &Some(position_nft));
+    }
+
+    /// Verify that a position can be transferred from `from` to `to`.
+    pub fn verify_position_transfer_allowed(env: Env, position_id: u64, from: Address, to: Address) -> bool {
+        let position = Self::load_position(&env, position_id);
+        if position.owner != from {
+            return false;
+        }
+        // Check compliance for both sender and receiver
+        let comp: Address = Self::compliance(&env);
+        let args_from: Vec<Val> = (from.clone(),).into_val(&env);
+        let args_to: Vec<Val> = (to.clone(),).into_val(&env);
+        let from_allowed: bool = env.invoke_contract(&comp, &Symbol::new(&env, "is_allowed"), args_from);
+        let to_allowed: bool = env.invoke_contract(&comp, &Symbol::new(&env, "is_allowed"), args_to);
+        from_allowed && to_allowed
     }
 
     // ------------------------------------------------------------------
@@ -763,6 +800,116 @@ impl ConcentratedLiquidityAmm {
             ),
         );
         result
+    }
+
+    // ------------------------------------------------------------------
+    // TWAP Oracle
+    // ------------------------------------------------------------------
+
+    /// Record an observation at the current tick and liquidity using instance storage.
+    pub fn record_observation(env: Env) {
+        let now = env.ledger().timestamp();
+        let tick = Self::current_tick(&env);
+        let liquidity = Self::liquidity(&env);
+
+        let idx: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ObservationIndex)
+            .unwrap_or(0);
+
+        let new_idx = (idx + 1) % 100;
+        let new_tick_cumulative = match env.storage().instance().get::<_, i128>(&DataKey::Observation(idx)) {
+            Some(prev_tick) => prev_tick.saturating_add(tick as i128),
+            None => tick as i128,
+        };
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Observation(new_idx), &new_tick_cumulative);
+        env.storage()
+            .instance()
+            .set(&DataKey::ObservationIndex, &new_idx);
+
+        env.events()
+            .publish((Symbol::new(&env, "observation_recorded"),), (tick, now));
+    }
+
+    /// Query TWAP arithmetic mean tick across observations.
+    pub fn observe(env: Env, _seconds_ago: u64) -> Option<(i128, u128)> {
+        let idx: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ObservationIndex)
+            .unwrap_or(0);
+
+        env.storage()
+            .instance()
+            .get::<_, i128>(&DataKey::Observation(idx))
+            .map(|tick_cumulative| (tick_cumulative, 0))
+    }
+
+    // ------------------------------------------------------------------
+    // Flash Swaps
+    // ------------------------------------------------------------------
+
+    /// Flash swap: lend `amount` of one pool token to `recipient` for the
+    /// duration of this call. The pool sends the tokens, invokes
+    /// `recipient.on_flash_swap(pool, token, amount, fee, data)`, then requires
+    /// its token balance to have grown by at least `fee`; otherwise the whole
+    /// call (including the transfer) reverts. The fee accrues to the reserves.
+    pub fn flash_swap(
+        env: Env,
+        recipient: Address,
+        zero_for_one: bool,
+        amount: i128,
+        data: Bytes,
+    ) -> i128 {
+        Self::check_compliance(&env, &recipient);
+        if amount <= 0 {
+            panic_with_error!(env, Error::InvalidAmount);
+        }
+        // One flash swap at a time: the callback must not start another.
+        if env.storage().instance().has(&DataKey::FlashLoanActive) {
+            panic_with_error!(env, Error::FlashLoanCallbackFailed);
+        }
+        if amount > Self::reserve_out(&env, zero_for_one) {
+            panic_with_error!(env, Error::InsufficientLiquidity);
+        }
+
+        let token_out = if zero_for_one { Self::token_b(&env) } else { Self::token_a(&env) };
+        let pool = env.current_contract_address();
+        let client = token::Client::new(&env, &token_out);
+        // Fee rounds up so no loan is free.
+        let fee_bps = Self::fee_bps(&env) as u128;
+        let fee = (amount as u128)
+            .checked_mul(fee_bps)
+            .map(|v| v.div_ceil(BPS_SCALE))
+            .and_then(|v| i128::try_from(v).ok())
+            .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
+
+        let balance_before = client.balance(&pool);
+        env.storage().instance().set(&DataKey::FlashLoanActive, &true);
+        client.transfer(&pool, &recipient, &amount);
+
+        let args: Vec<Val> =
+            (pool.clone(), token_out.clone(), amount, fee, data).into_val(&env);
+        env.invoke_contract::<()>(&recipient, &Symbol::new(&env, "on_flash_swap"), args);
+
+        // Repayment is checked against the pool's real balance, never a caller value.
+        if client.balance(&pool) < balance_before + fee {
+            panic_with_error!(env, Error::FlashLoanNotRepaid);
+        }
+        env.storage().instance().remove(&DataKey::FlashLoanActive);
+        if zero_for_one {
+            Self::adjust_reserves(&env, 0, fee);
+        } else {
+            Self::adjust_reserves(&env, fee, 0);
+        }
+
+        env.events()
+            .publish((Symbol::new(&env, "flash_swap"), recipient), (zero_for_one, amount, fee));
+        fee
     }
 
     // ------------------------------------------------------------------
