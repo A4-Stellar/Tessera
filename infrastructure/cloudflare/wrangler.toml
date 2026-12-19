@@ -23,6 +23,18 @@ workers_dev = true
 binding = "RATE_LIMIT"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
 
+[[kv_namespaces]]
+binding = "TENANT_RATE_LIMITS_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[durable_objects.bindings]]
+name = "TENANT_RATE_LIMITER"
+class_name = "TenantRateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TenantRateLimiter"]
+
 # ---------------------------------------------------------------------------
 # Plain-text bindings. Override per environment as needed.
 # ---------------------------------------------------------------------------
@@ -35,6 +47,11 @@ ORIGIN_URL = "https://api.tessera.xyz"
 RATE_LIMIT_MAX = "300"
 RATE_LIMIT_WINDOW_SECONDS = "60"
 RATE_LIMIT_FAIL_OPEN = "true"
+ORIGIN_SHIELD_REQUIRED = "true"
+ORIGIN_SHIELD_KEY_ID = "active"
+TENANT_TIER_LIMITS_JSON = '{"free":60,"starter":300,"pro":1200,"enterprise":6000}'
+STELLAR_TOML_CACHE_TTL_SECONDS = "30"
+STELLAR_TOML_STALE_SECONDS = "300"
 
 # Static REST responses cached at the edge with stale-while-revalidate.
 CACHE_PATHS = "/stats,/assets,/v1/stats,/v1/assets"
@@ -60,4 +77,7 @@ BOT_PROTECTION = "true"
 # Secrets — set out-of-band, never in this file:
 #   npx wrangler secret put JWT_SECRET      # HS256 signing key
 #   npx wrangler secret put JWT_JWKS_URL    # if you prefer not to keep it in vars
+#   npx wrangler secret put ORIGIN_SHIELD_SECRET
+#   npx wrangler secret put STELLAR_TOML_PUBLIC_KEY
+#   Set ORIGIN_SHIELD_KEY_ID as a var; retain the previous key in the API during rotation.
 # ---------------------------------------------------------------------------

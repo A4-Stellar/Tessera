@@ -64,6 +64,7 @@ async fn main() {
     }
 
     init_tracing();
+    indexer::cloudflare_invalidator::start_stellar_toml_publisher();
 
     let config = match Config::from_env() {
         Ok(c) => c,

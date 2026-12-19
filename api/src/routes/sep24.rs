@@ -525,6 +525,10 @@ pub async fn register_allowlist_entry(address: &str) -> AllowlistOutcome {
 /// `GET /.well-known/stellar.toml` — anchor discovery metadata.
 #[utoipa::path(get, path="/.well-known/stellar.toml", tag="SEP24", responses((status=200, description="Stellar anchor TOML")))]
 pub async fn stellar_toml() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain")], render_stellar_toml())
+}
+
+pub fn render_stellar_toml() -> String {
     let cfg = Sep24Config::from_env();
     let mut lines = vec![
         format!("SIGNING_KEY={}", cfg.signing_key),
@@ -537,7 +541,7 @@ pub async fn stellar_toml() -> impl IntoResponse {
     if let Some(accounts) = cfg.accounts {
         lines.push(format!("ACCOUNTS={accounts}"));
     }
-    ([(header::CONTENT_TYPE, "text/plain")], format!("{}\n", lines.join("\n")))
+    format!("{}\n", lines.join("\n"))
 }
 
 /// `POST /sep24/transactions/deposit/interactive` — begin an interactive

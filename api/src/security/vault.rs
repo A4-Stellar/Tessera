@@ -11,13 +11,118 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tokio::sync::{broadcast, RwLock};
 use tracing::{error, info, warn};
 
 /// Default lease renewal threshold: renew when 80% of lease duration has elapsed.
 pub const DEFAULT_RENEWAL_THRESHOLD_PERCENT: f64 = 0.8;
+const ORIGIN_SHIELD_MAX_AGE_SECONDS: u64 = 60;
+
+fn origin_shield_keys() -> Vec<(String, Vec<u8>)> {
+    [
+        ("ORIGIN_SHIELD_KEY_ID", "ORIGIN_SHIELD_SECRET"),
+        (
+            "ORIGIN_SHIELD_PREVIOUS_KEY_ID",
+            "ORIGIN_SHIELD_PREVIOUS_SECRET",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(id_var, secret_var)| {
+        let id = std::env::var(id_var).ok()?;
+        let secret = std::env::var(secret_var).ok()?;
+        (id.len() <= 64 && !id.is_empty() && secret.len() >= 32)
+            .then(|| (id, secret.into_bytes()))
+    })
+    .collect()
+}
+
+fn origin_shield_required() -> bool {
+    std::env::var("ORIGIN_SHIELD_REQUIRED")
+        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn verify_origin_shield_header(
+    header: &str,
+    method: &str,
+    path_and_query: &str,
+    now_epoch: u64,
+    keys: &[(String, Vec<u8>)],
+) -> bool {
+    let mut fields = header.split('.');
+    let (Some("v1"), Some(key_id), Some(timestamp), Some(signature), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return false;
+    };
+    let Ok(timestamp) = timestamp.parse::<u64>() else {
+        return false;
+    };
+    if now_epoch.abs_diff(timestamp) > ORIGIN_SHIELD_MAX_AGE_SECONDS {
+        return false;
+    }
+    let Some((_, secret)) = keys.iter().find(|(id, _)| id == key_id) else {
+        return false;
+    };
+    let Ok(signature) = URL_SAFE_NO_PAD.decode(signature) else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(
+        format!(
+            "v1\n{key_id}\n{timestamp}\n{}\n{path_and_query}",
+            method.to_ascii_uppercase()
+        )
+        .as_bytes(),
+    );
+    mac.verify_slice(&signature).is_ok()
+}
+
+/// Reject requests that did not arrive through the edge worker when enabled.
+pub async fn origin_shield_middleware(req: Request<Body>, next: Next) -> Response {
+    if !origin_shield_required() {
+        return next.run(req).await;
+    }
+    let keys = origin_shield_keys();
+    if keys.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "origin shield is misconfigured").into_response();
+    }
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    let valid = req
+        .headers()
+        .get("x-tessera-origin-shield")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|header| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            verify_origin_shield_header(header, req.method().as_str(), path_and_query, now, &keys)
+        });
+    if !valid {
+        return (StatusCode::FORBIDDEN, "origin shield verification failed").into_response();
+    }
+    next.run(req).await
+}
 
 #[derive(Debug, Clone)]
 pub struct VaultConfig {
@@ -458,6 +563,54 @@ impl DynamicSecretsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed_origin_header(key_id: &str, secret: &[u8], timestamp: u64, method: &str, target: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("valid HMAC key");
+        mac.update(format!("v1\n{key_id}\n{timestamp}\n{method}\n{target}").as_bytes());
+        format!(
+            "v1.{key_id}.{timestamp}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        )
+    }
+
+    #[test]
+    fn origin_shield_accepts_active_or_previous_key_and_rejects_tampering() {
+        let active = ("active".to_string(), b"active-secret-material-32-bytes".to_vec());
+        let previous = ("previous".to_string(), b"previous-secret-material-32-byte".to_vec());
+        let keys = vec![active.clone(), previous.clone()];
+        let timestamp = 1_700_000_000;
+        let active_header = signed_origin_header("active", &active.1, timestamp, "POST", "/v1/assets?id=1");
+        let previous_header = signed_origin_header("previous", &previous.1, timestamp, "POST", "/v1/assets?id=1");
+
+        assert!(verify_origin_shield_header(
+            &active_header,
+            "POST",
+            "/v1/assets?id=1",
+            timestamp,
+            &keys,
+        ));
+        assert!(verify_origin_shield_header(
+            &previous_header,
+            "POST",
+            "/v1/assets?id=1",
+            timestamp,
+            &keys,
+        ));
+        assert!(!verify_origin_shield_header(
+            &active_header,
+            "POST",
+            "/v1/assets?id=2",
+            timestamp,
+            &keys,
+        ));
+        assert!(!verify_origin_shield_header(
+            &active_header,
+            "POST",
+            "/v1/assets?id=1",
+            timestamp + ORIGIN_SHIELD_MAX_AGE_SECONDS + 1,
+            &keys,
+        ));
+    }
 
     #[test]
     fn test_dynamic_credentials_next_renewal_delay() {

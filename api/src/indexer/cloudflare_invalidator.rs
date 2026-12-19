@@ -4,6 +4,9 @@
 //! contract IDs to Cloudflare KV so edge workers bypass cache for affected assets.
 
 use std::time::Duration;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone)]
@@ -91,4 +94,94 @@ impl CloudflareKvInvalidator {
             }
         }
     }
+
+    /// Publish the API's effective tenant policy for the edge Durable Object.
+    pub async fn push_tenant_rate_limit(
+        &self,
+        tenant_id: &str,
+        capacity: u32,
+        refill_per_second: f64,
+    ) -> Result<(), String> {
+        let encoded_tenant = url::form_urlencoded::byte_serialize(tenant_id.as_bytes()).collect::<String>();
+        let url = format!(
+            "{}/accounts/{}/storage/kv/namespaces/{}/values/tenant-rate-limit%3A{}",
+            self.config.base_url.trim_end_matches('/'),
+            self.config.account_id,
+            self.config.namespace_id,
+            encoded_tenant
+        );
+        let window_limit = (capacity as f64 + refill_per_second * 60.0).ceil() as u32;
+        let body = serde_json::json!({ "windowLimit": window_limit });
+        let response = self
+            .client
+            .put(url)
+            .header("Authorization", format!("Bearer {}", self.config.api_token))
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|error| format!("Cloudflare tenant-limit KV request failed: {error}"))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Cloudflare tenant-limit KV returned {}", response.status()))
+        }
+    }
+
+    pub async fn push_signed_stellar_toml(&self, document: &str, signing_key: &SigningKey) -> Result<(), String> {
+        let encoded_signature = URL_SAFE_NO_PAD.encode(signing_key.sign(document.as_bytes()).to_bytes());
+        let body = serde_json::json!({
+            "document": document,
+            "signature": encoded_signature,
+        });
+        let url = format!(
+            "{}/accounts/{}/storage/kv/namespaces/{}/values/stellar-toml",
+            self.config.base_url.trim_end_matches('/'),
+            self.config.account_id,
+            self.config.namespace_id
+        );
+        let response = self
+            .client
+            .put(url)
+            .header("Authorization", format!("Bearer {}", self.config.api_token))
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|error| format!("Cloudflare stellar.toml KV request failed: {error}"))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Cloudflare stellar.toml KV returned {}", response.status()))
+        }
+    }
+}
+
+pub fn start_stellar_toml_publisher() {
+    let Some(config) = CloudflareKvConfig::from_env() else {
+        return;
+    };
+    let Ok(seed) = std::env::var("STELLAR_TOML_SIGNING_KEY").and_then(|value| {
+        hex::decode(value).map_err(|error| std::env::VarError::NotUnicode(error.to_string().into()))
+    }) else {
+        return;
+    };
+    let Ok(seed): Result<[u8; 32], _> = seed.try_into() else {
+        return;
+    };
+    let publisher = CloudflareKvInvalidator::new(config);
+    let signing_key = SigningKey::from_bytes(&seed);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            let document = crate::routes::sep24::render_stellar_toml();
+            if let Err(error) = publisher
+                .push_signed_stellar_toml(&document, &signing_key)
+                .await
+            {
+                warn!(%error, "failed to publish signed stellar.toml to Cloudflare KV");
+            }
+            interval.tick().await;
+        }
+    });
 }

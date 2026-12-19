@@ -13,6 +13,9 @@
     "@pulumi/gcp": "^7.0.0",
     "@pulumi/cloudflare": "^5.0.0"
   },
+  "overrides": {
+    "cross-spawn": "^7.1.1"
+  },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "chai": "^5.2.1",
