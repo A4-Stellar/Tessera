@@ -305,7 +305,11 @@ pub struct CrossRegionSyncCoordinator {
     pub primary_region: ContinentRegion,
     pub router: DynamicReadRouter,
     pub lag_monitor: ReplicationLagMonitor,
+    pub wal_divergence_threshold_bytes: u64,
+    write_fenced: bool,
 }
+
+pub const DEFAULT_WAL_DIVERGENCE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 impl CrossRegionSyncCoordinator {
     pub fn new_three_region_setup(
@@ -341,6 +345,26 @@ impl CrossRegionSyncCoordinator {
             primary_region: ContinentRegion::NorthAmericaUS,
             router,
             lag_monitor: ReplicationLagMonitor::default(),
+            wal_divergence_threshold_bytes: DEFAULT_WAL_DIVERGENCE_THRESHOLD_BYTES,
+            write_fenced: false,
+        }
+    }
+
+    /// Fence writes while regional WAL positions diverge beyond the configured bound.
+    pub fn record_wal_divergence(&mut self, local_lsn: u64, remote_lsn: u64) -> bool {
+        self.write_fenced = local_lsn.abs_diff(remote_lsn) > self.wal_divergence_threshold_bytes;
+        !self.write_fenced
+    }
+
+    pub fn writes_paused(&self) -> bool {
+        self.write_fenced
+    }
+
+    pub fn ensure_writes_allowed(&self) -> Result<(), &'static str> {
+        if self.write_fenced {
+            Err("writes are fenced while cross-region WAL divergence is high")
+        } else {
+            Ok(())
         }
     }
 
@@ -479,6 +503,18 @@ mod tests {
         assert!(alert3.is_none());
         let restored_node = coord.router.route_read(&client_eu).expect("restored node");
         assert_eq!(restored_node.region, ContinentRegion::EuropeEU);
+    }
+
+    #[test]
+    fn test_wal_divergence_fences_and_resumes_writes() {
+        let mut coord = CrossRegionSyncCoordinator::new_three_region_setup("us", "eu", "ap");
+        assert!(coord.ensure_writes_allowed().is_ok());
+        assert!(!coord.record_wal_divergence(100, 101 + DEFAULT_WAL_DIVERGENCE_THRESHOLD_BYTES));
+        assert!(coord.writes_paused());
+        assert!(coord.ensure_writes_allowed().is_err());
+        assert!(coord.record_wal_divergence(101, 100));
+        assert!(!coord.writes_paused());
+        assert!(coord.ensure_writes_allowed().is_ok());
     }
 }
 

@@ -5496,6 +5496,7 @@ dependencies = [
  "futures",
  "governor",
  "hex",
+ "hmac",
  "insta",
  "metrics",
  "metrics-exporter-prometheus",
