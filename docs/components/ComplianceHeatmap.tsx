@@ -163,7 +163,7 @@ export function ComplianceHeatmap({
         <svg
           viewBox={`0 0 640 ${svgHeight}`}
           className="h-auto w-full"
-          role="img"
+          role="group"
           aria-labelledby={`${chartId}-title`}
         >
           {/* World map background outline / grid */}

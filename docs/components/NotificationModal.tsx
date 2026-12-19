@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import { useDialogFocus } from "@/hooks/useDialogFocus";
 import {
   NotificationPreferences,
   getStoredPreferences,
@@ -42,38 +43,8 @@ export function NotificationModal({ isOpen, onClose }: NotificationModalProps) {
     }
   }, [isOpen]);
 
-  // Trap focus and close on Escape
-  useEffect(() => {
-    if (!isOpen) return;
-
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        onClose();
-        return;
-      }
-
-      if (e.key === "Tab" && modalRef.current) {
-        const focusable = modalRef.current.querySelectorAll<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-        );
-        if (focusable.length === 0) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    }
-
-    document.addEventListener("keydown", handleKeyDown);
-    closeBtnRef.current?.focus();
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  // Trap focus, close on Escape, and return focus to the opener on close.
+  useDialogFocus(modalRef, isOpen, onClose, { initialFocus: closeBtnRef });
 
   if (!isOpen) return null;
 
@@ -299,7 +270,7 @@ export function NotificationModal({ isOpen, onClose }: NotificationModalProps) {
 
         {/* Feedback Message */}
         {statusMessage && (
-          <div className="mt-4 rounded-xl border border-brand-500/20 bg-brand-500/10 px-3.5 py-2.5 text-xs text-brand-300">
+          <div role="status" aria-live="polite" className="mt-4 rounded-xl border border-brand-500/20 bg-brand-500/10 px-3.5 py-2.5 text-xs text-brand-300">
             {statusMessage}
           </div>
         )}
