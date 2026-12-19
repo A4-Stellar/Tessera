@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "threshold_percent": 5,
+  "unit": "soroban_cpu_instructions",
+  "contracts": {}
+}
