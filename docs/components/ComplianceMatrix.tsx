@@ -569,6 +569,7 @@ ${sampleRules
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
+            aria-label="Search country or code"
             placeholder="Search country or code..."
             value={searchQuery}
             onChange={(e) => {
@@ -715,8 +716,9 @@ ${sampleRules
         {/* Pagination Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-white/[0.02] p-3 text-xs text-base-300">
           <div className="flex items-center gap-2">
-            <span>Show per page:</span>
+            <span id="compliance-matrix-page-size">Show per page:</span>
             <select
+              aria-labelledby="compliance-matrix-page-size"
               value={pageSize}
               onChange={(e) => {
                 setPageSize(Number(e.target.value));
@@ -818,8 +820,9 @@ ${sampleRules
 
         {/* Contract Admin Input */}
         <div className="my-3 flex flex-wrap items-center gap-2 text-xs">
-          <label className="text-base-300">Contract Admin Stellar Key:</label>
+          <label htmlFor="compliance-matrix-admin" className="text-base-300">Contract Admin Stellar Key:</label>
           <input
+            id="compliance-matrix-admin"
             type="text"
             value={contractAdmin}
             onChange={(e) => setContractAdmin(e.target.value)}
@@ -829,7 +832,10 @@ ${sampleRules
 
         {/* Code Output Box */}
         <div className="relative">
-          <pre className="max-h-64 overflow-x-auto rounded-lg border border-white/10 bg-black/70 p-4 font-mono text-xs text-base-200">
+          <pre
+            tabIndex={0}
+            aria-label="Generated compliance contract code"
+            className="max-h-64 overflow-x-auto rounded-lg border border-white/10 bg-black/70 p-4 font-mono text-xs text-base-200">
             <code>{generatedCode}</code>
           </pre>
         </div>

@@ -71,9 +71,68 @@ sudo ./xdp_ddos_loader.py --interface eth0 --mode drv --control-port 50051 --met
 python3 infrastructure/ebpf/load_test_syn_flood.py
 ```
 
+## Tokio executor poll-stall profiler (issue #96)
+
+`tokio_stall_profiler.c` + `tokio_stall_profiler.py` catch async handlers that
+block a Tokio worker thread, for example a synchronous XDR decode, an Arkworks
+Groth16 proof or a RocksDB read on an async task. They attach to a running
+`tessera-api` without recompiling it.
+
+- **What is measured**: a uprobe/uretprobe pair on every monomorphised
+  `tokio::runtime::task::raw::poll` instance times each task poll. These are
+  called through the task vtable, so they are never inlined.
+- **Evidence for a slow poll**: once a poll has run past the threshold
+  (`--threshold-ms`, default 10ms), the program records:
+  - **on-CPU**: user stacks from a CPU-clock perf event, for busy work such as
+    proving, decoding or hashing.
+  - **off-CPU**: the user stack at `sched_switch` switch-out and the time until
+    switch-in, for sleeps, blocking I/O and lock waits.
+  - **blocking calls**: uprobes on `ark_groth16` proving and RocksDB
+    (`rocksdb_get`/`put`/`write`… and `rocksdb::DBImpl::Get`/`Write`) time
+    the longest such call inside the poll. Add your own with
+    `--blocking-symbol-re`.
+- **Output**: each stall goes through a BPF ring buffer to the collector,
+  which:
+  - folds the offending stack (`comm;[on_cpu|off_cpu];root;…;leaf <stall ms>`);
+  - exports `tessera_tokio_poll_stall_seconds{kind,blocking_call}`,
+    `tessera_tokio_polls_total`, `tessera_tokio_poll_stalls_total` and
+    `tessera_tokio_poll_stall_events_dropped_total` on `:9438/metrics`.
+- **Automated flamegraphs**: with `--flamegraph-dir`, every
+  `--flamegraph-interval` seconds (default 60) that saw a stall writes
+  `tokio-stalls-<UTC>.folded`. It also writes an `.svg` when
+  `inferno-flamegraph` or `flamegraph.pl` is on PATH.
+
+```bash
+sudo ./tokio_stall_profiler.py --pid "$(pgrep -f tessera-api)" --flamegraph-dir /var/lib/tessera/stalls
+curl -s localhost:9438/metrics | grep tessera_tokio_poll_stall
+```
+
+Requirements:
+
+- Root (or CAP_BPF + CAP_PERFMON), BCC and a kernel with BPF ring buffers
+  (>= 5.8).
+- The target must keep its symbols (not stripped).
+- For complete user stacks, build the target with frame pointers:
+  `RUSTFLAGS="-C force-frame-pointers=yes"`.
+
+Overhead: on the hot path the cost is two uprobe hits and one hash update per
+poll. Stacks are only walked for polls already over the threshold. The live
+test checks that the extra CPU per request stays under 2% for requests doing
+about 0.35ms of work each. Workloads made mostly of microsecond-long polls pay
+proportionally more, so attach on demand in that case.
+
+`stall_fixture/` is a small Tokio program used by the live test. Every 200ms
+it injects a 50ms blocking call, alternating a sleep (`blocking_xdr_decode`,
+off-CPU) and a spin (`busy_groth16_prove`, on-CPU). The test asserts that both
+offending stacks are caught and that every caught stall is at least 50ms. It
+also has a `bench` mode for the overhead check.
+
 ## Running Tests
 
 ```bash
 python3 -m unittest infrastructure/ebpf/test_socket_profiler.py
 python3 -m unittest infrastructure/ebpf/test_xdp_ddos.py
+python3 -m unittest infrastructure/ebpf/test_tokio_stall_profiler.py
+# live probes against stall_fixture (Linux, root, BCC, cargo):
+sudo -E python3 -m unittest infrastructure/ebpf/test_tokio_stall_profiler.py
 ```

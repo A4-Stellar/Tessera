@@ -34,7 +34,7 @@ export function CalloutBox({ variant = "note", title, children }: CalloutBoxProp
         </span>
         <span>{title ?? v.label}</span>
       </div>
-      <div className="pl-7 text-sm leading-7 text-base-200 [&>*+*]:mt-2 [&_a]:text-brand-400 [&_code]:rounded [&_code]:bg-white/10 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.85em]">
+      <div className="pl-7 text-sm leading-7 text-base-200 [&>*+*]:mt-2 [&_a]:text-brand-400 [&_a]:underline [&_a]:underline-offset-2 [&_code]:rounded [&_code]:bg-white/10 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.85em]">
         {children}
       </div>
     </div>

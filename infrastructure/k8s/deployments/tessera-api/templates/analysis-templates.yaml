@@ -66,4 +66,39 @@ spec:
                 }[2m]
               )) by (le)
             )
+---
+# AnalysisTemplate: p99 request duration check (rwa_http_request_duration_seconds).
+# Used by the Tessera operator's canary rollouts (TesseraIndexer
+# spec.canaryRollout). A breach fails the AnalysisRun, and the operator
+# aborts the rollout back to the stable revision.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: {{ include "tessera-api.fullname" . }}-p99-duration
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tessera-api.labels" . | nindent 4 }}
+spec:
+  args:
+    - name: service-name
+    - name: p99-threshold-seconds
+      value: "{{ .Values.analysis.p99LatencyThresholdSeconds }}"
+  metrics:
+    - name: p99-duration
+      interval: {{ .Values.analysis.intervalSeconds }}s
+      count: {{ .Values.analysis.count }}
+      failureLimit: {{ .Values.analysis.failureLimit }}
+      successCondition: result[0] < {{`{{args.p99-threshold-seconds}}`}}
+      failureCondition: result[0] >= {{`{{args.p99-threshold-seconds}}`}}
+      provider:
+        prometheus:
+          address: {{ .Values.analysis.prometheusAddress }}
+          query: |
+            histogram_quantile(0.99,
+              sum(rate(
+                rwa_http_request_duration_seconds_bucket{
+                  service="{{`{{args.service-name}}`}}"
+                }[2m]
+              )) by (le)
+            )
 {{- end }}

@@ -37,6 +37,9 @@ analysis:
   errorRateThreshold: 1.0
   # -- Maximum p95 latency in milliseconds before aborting.
   p95LatencyThresholdMs: 500
+  # -- Maximum p99 of rwa_http_request_duration_seconds before the operator's
+  # canary rollout is aborted and rolled back.
+  p99LatencyThresholdSeconds: 1.5
   # -- How often to sample metrics during analysis.
   intervalSeconds: 30
   # -- Number of metric samples to collect per analysis run.

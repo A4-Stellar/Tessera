@@ -23,6 +23,8 @@ async function main() {
   console.log(`Soroban RPC URL:     ${config.rpcUrl}`);
   console.log(`Tessera API URL:     ${config.apiUrl}`);
   console.log(`Check Interval:      ${config.checkIntervalSeconds}s`);
+  console.log(`Region:              ${config.region}`);
+  console.log(`Status Page Ingest:  ${config.statusPageIngestUrl ? 'Configured (Active)' : 'Disabled'}`);
   console.log(`Failure Threshold:   > ${config.consecutiveFailureThreshold} consecutive failures`);
   console.log(`Discord Webhook:     ${config.discordWebhookUrl ? 'Configured (Active)' : 'Disabled'}`);
   console.log(`Telegram Bot:        ${config.telegramBotToken ? 'Configured (Active)' : 'Disabled'}`);

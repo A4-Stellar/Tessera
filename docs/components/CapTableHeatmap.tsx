@@ -214,8 +214,12 @@ export function CapTableHeatmap({
 
   const wsUrl = useMemo(() => getWsUrl(apiBaseUrl), [apiBaseUrl]);
 
+  // Polite announcement of live updates for screen readers (WCAG 4.1.3).
+  const [announcement, setAnnouncement] = useState("");
   const handleTransfer = useCallback((event: TransferEvent) => {
     setHolders((prev) => applyTransfer(prev, event));
+    const amount = event.amount !== undefined ? ` of ${event.amount}` : "";
+    setAnnouncement(`Live transfer${amount} received; heatmap updated at ${new Date().toLocaleTimeString()}.`);
   }, []);
 
   const groups = useMemo<GroupNode[]>(() => {
@@ -289,6 +293,11 @@ export function CapTableHeatmap({
   return (
     <div className="my-6 rounded-xl border border-white/10 bg-white/[0.03] p-4">
       {live && <LiveTransferBridge url={wsUrl} onTransfer={handleTransfer} />}
+      {live && (
+        <p role="status" aria-live="polite" className="sr-only">
+          {announcement}
+        </p>
+      )}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-base font-semibold text-base-100">

@@ -6,7 +6,13 @@ import { UptimeGraph } from "@/components/UptimeGraph";
 import { IncidentBanner, IncidentHistory } from "@/components/IncidentBanner";
 import { SubscribeModal } from "@/components/SubscribeModal";
 import { formatLatency } from "@/lib/monitor";
-import type { StatusPayload, UptimeRecord, ServiceResult, IncidentRecord } from "@/lib/monitor";
+import type {
+  StatusPayload,
+  UptimeRecord,
+  ServiceResult,
+  IncidentRecord,
+  RegionLatency,
+} from "@/lib/monitor";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -15,7 +21,44 @@ import type { StatusPayload, UptimeRecord, ServiceResult, IncidentRecord } from 
 type ApiStatusResponse = StatusPayload & {
   probe_duration_ms: number;
   uptime: UptimeRecord[];
+  quorum?: { active: boolean; regions: string[]; quorum: number; confirm_windows: number };
 };
+
+// ---------------------------------------------------------------------------
+// Per-region latency breakdown (#92)
+// ---------------------------------------------------------------------------
+
+function RegionBreakdown({ serviceName, regions }: { serviceName: string; regions: RegionLatency[] }) {
+  return (
+    <table className="mt-4 w-full text-xs">
+      <caption className="sr-only">Probe results by region for {serviceName}</caption>
+      <thead>
+        <tr className="text-gray-500 text-left">
+          <th scope="col" className="font-medium pb-1">Region</th>
+          <th scope="col" className="font-medium pb-1">Status</th>
+          <th scope="col" className="font-medium pb-1 text-right">Latency</th>
+        </tr>
+      </thead>
+      <tbody>
+        {regions.map((r) => (
+          <tr key={r.region} className="border-t border-gray-800">
+            <td className="py-1.5 font-mono text-gray-300">{r.region}</td>
+            <td className="py-1.5">
+              <span className="inline-flex items-center gap-1.5">
+                <StatusBadge status={r.status} size="sm" />
+                <span className="text-gray-400 capitalize">{r.status}</span>
+                {r.ledger_lag !== undefined && r.ledger_lag > 0 && (
+                  <span className="text-gray-500">({r.ledger_lag} ledgers behind)</span>
+                )}
+              </span>
+            </td>
+            <td className="py-1.5 text-right tabular-nums text-gray-300">{formatLatency(r.latency_ms)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Example incident history (in production, fetched from /api/incidents)
@@ -94,6 +137,9 @@ function ServiceCard({
 
       {uptimeRecord && (
         <UptimeGraph uptimeRecord={uptimeRecord} serviceName={service.name} />
+      )}
+      {service.regions && service.regions.length > 0 && (
+        <RegionBreakdown serviceName={service.name} regions={service.regions} />
       )}
 
       {service.error && (
@@ -293,6 +339,11 @@ export default function StatusPage() {
               <p className="mt-4 text-xs text-gray-600">
                 Probe completed in {data.probe_duration_ms}ms ·{" "}
                 {new Date(data.checked_at).toLocaleTimeString()}
+              </p>
+              <p className="mt-1 text-xs text-gray-600">
+                {data.quorum?.active
+                  ? `Outages are confirmed when ${data.quorum.quorum} of ${data.quorum.regions.length} regions (${data.quorum.regions.join(", ")}) agree for ${data.quorum.confirm_windows} consecutive probe windows.`
+                  : "Single-location probe: no regional monitors are reporting."}
               </p>
             </div>
           </section>
