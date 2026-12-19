@@ -85,6 +85,7 @@ pub mod client;
 pub mod error;
 pub mod models;
 pub mod mmr;
+pub mod webhook;
 
 // Re-exports for convenience
 pub use client::{ClientConfig, TesseraClient};

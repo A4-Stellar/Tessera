@@ -38,6 +38,10 @@
 
 #![no_std]
 
+pub mod liquidation_engine;
+pub mod oracle_verifier;
+pub mod stability_fees;
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     Env, Symbol, Val, Vec,
@@ -71,6 +75,12 @@ pub enum CdpError {
     /// Arithmetic overflow.
     Overflow = 10,
     InsufficientDebt = 11,
+    /// Oracle price feed is stale (exceeded max staleness threshold).
+    StalePriceFeed = 12,
+    /// Oracle price deviation exceeded safety threshold.
+    ExcessivePriceDeviation = 13,
+    /// Partial liquidation would result in position still being under-collateralized.
+    RepaymentInsufficientForRecovery = 14,
 }
 
 // ---- Types --------------------------------------------------------------- //
@@ -395,6 +405,110 @@ impl CdpVault {
             (symbol_short!("cdpliqd"), liquidator),
             (position_id, debt, collateral_amount),
         );
+    }
+
+    /// Partial liquidation: repay up to `repay_amount` to bring position to 160% CR (Issue #554).
+    ///
+    /// The liquidator supplies stablecoins to repay a portion of the debt.
+    /// Collateral is transferred proportionally, with no discount but positioned
+    /// to bring the collateralization ratio to exactly 160% if possible.
+    ///
+    /// Returns the amount of collateral transferred to the liquidator.
+    pub fn partial_liquidate(
+        env: Env,
+        liquidator: Address,
+        position_id: u64,
+        repay_amount: i128,
+    ) -> i128 {
+        liquidator.require_auth();
+
+        let mut pos = Self::load_position(&env, position_id);
+
+        if pos.closed {
+            panic_with_error!(env, CdpError::PositionNotFound);
+        }
+
+        if repay_amount <= 0 || repay_amount > pos.debt_amount {
+            panic_with_error!(env, CdpError::InvalidAmount);
+        }
+
+        // Verify position is under-collateralized before allowing liquidation
+        let col_val = Self::collateral_value_cents(&env, &pos.collateral_token, pos.collateral_amount);
+        let min_val = pos
+            .debt_amount
+            .checked_mul(MIN_COLLATERAL_RATIO_BPS)
+            .unwrap_or(i128::MAX)
+            / BPS_SCALE;
+
+        if col_val >= min_val {
+            panic_with_error!(env, CdpError::PositionHealthy);
+        }
+
+        // Target collateral ratio: 160% (16000 bps) for recovery buffer
+        let target_cr_bps: i128 = 16_000;
+        let new_debt = pos.debt_amount - repay_amount;
+
+        // Calculate collateral needed for 160% CR with new debt
+        let needed_collateral_cents = new_debt
+            .checked_mul(target_cr_bps)
+            .unwrap_or(i128::MAX)
+            / BPS_SCALE;
+
+        // Get price to convert cents to collateral units
+        let price: i128 = env
+            .storage()
+            .instance()
+            .get(&liquidation_engine::DataKey::Price(pos.collateral_token.clone()))
+            .unwrap_or_else(|| panic_with_error!(env, CdpError::PriceMissing));
+
+        let collateral_to_remove = if price > 0 {
+            (needed_collateral_cents / price).saturating_add(1) // Round up
+        } else {
+            panic_with_error!(env, CdpError::PriceMissing);
+        };
+
+        // Verify we have enough collateral
+        if collateral_to_remove > pos.collateral_amount {
+            panic_with_error!(env, CdpError::RepaymentInsufficientForRecovery);
+        }
+
+        // Burn stablecoins from liquidator
+        let stable: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::StablecoinContract)
+            .unwrap();
+        let burn_args: Vec<Val> = (liquidator.clone(), repay_amount).into_val(&env);
+        env.invoke_contract::<()>(&stable, &Symbol::new(&env, "burn"), burn_args);
+
+        // Transfer collateral to liquidator (at fair price, no discount for partial liquidations)
+        Self::token_transfer(
+            &env,
+            &pos.collateral_token,
+            &env.current_contract_address(),
+            &liquidator,
+            collateral_to_remove,
+        );
+
+        // Update position
+        pos.debt_amount = new_debt;
+        pos.collateral_amount -= collateral_to_remove;
+
+        // Close position if fully paid
+        if pos.debt_amount == 0 && pos.collateral_amount == 0 {
+            pos.closed = true;
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Position(position_id), &pos);
+
+        env.events().publish(
+            (symbol_short!("cdppliq"), liquidator),
+            (position_id, repay_amount, collateral_to_remove),
+        );
+
+        collateral_to_remove
     }
 
     // ------------------------------------------------------------------

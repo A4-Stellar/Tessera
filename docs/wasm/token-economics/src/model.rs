@@ -132,6 +132,58 @@ impl Params {
             dividend_lambda: clamp(get(13, 60.0), 1.0, 100_000.0),
         }
     }
+
+    /// Calibrate volatility and drift from historical price series using
+    /// a simple discrete return regression on the geometric random walk.
+    ///
+    /// The model assumes log returns: r_t = log(p_t / p_{t-1})
+    /// and decomposes: r_t ≈ drift + σ * ε_t  where ε_t ~ N(0,1)
+    ///
+    /// Returns (drift, volatility) estimates calibrated to the input series.
+    pub fn calibrate_from_history(price_series: &[f64]) -> Self {
+        // Use default params as starting point
+        let mut params = Self::default();
+
+        if price_series.len() < 2 {
+            return params;
+        }
+
+        // Calculate log returns
+        let mut sum_returns = 0.0f64;
+        let mut sum_sq_returns = 0.0f64;
+        let mut count = 0usize;
+
+        for window in price_series.windows(2) {
+            let t = window[0];
+            let t1 = window[1];
+            if t > 0.0 && t1.is_finite() {
+                let log_ret = (t1 / t).ln();
+                sum_returns += log_ret;
+                sum_sq_returns += log_ret * log_ret;
+                count += 1;
+            }
+        }
+
+        if count < 2 {
+            return params;
+        }
+
+        // Mean of returns (drift component)
+        let mean_ret = sum_returns / count as f64;
+        // Variance of returns (volatility component)
+        let var_ret = (sum_sq_returns - sum_returns * sum_returns / count as f64) / (count as f64 - 1f64);
+
+        // Annualized volatility (sqrt of variance per step * sqrt(252 trading days))
+        let annualized_vol = (var_ret * 252.0).sqrt();
+        // Drift is the mean return (already per-step)
+        let drift_estimate = mean_ret;
+
+        // Clamp to reasonable ranges
+        params.volatility = clamp(annualized_vol.max(0.0), 0.0, 2.0);
+        params.drift = clamp(drift_estimate, -1.0, 1.0);
+
+        params
+    }
 }
 
 #[derive(Debug, Clone)]

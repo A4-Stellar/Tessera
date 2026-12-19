@@ -13,6 +13,10 @@ export type ServiceStatus = "operational" | "degraded" | "outage" | "maintenance
 
 export type OverallStatus = "all_operational" | "partial_outage" | "major_outage" | "maintenance";
 
+export type IncidentStatus = "investigating" | "identified" | "monitoring" | "resolved";
+
+export type IncidentSeverity = "minor" | "major" | "critical";
+
 export interface ServiceResult {
   /** Unique identifier for the service. */
   id: string;
@@ -28,7 +32,6 @@ export interface ServiceResult {
   checked_at: string;
   /** Optional error message for failed probes. */
   error?: string;
-}
 
 export interface StatusPayload {
   overall: OverallStatus;
@@ -58,8 +61,8 @@ export interface DailyRecord {
 export interface IncidentRecord {
   id: string;
   title: string;
-  status: "investigating" | "identified" | "monitoring" | "resolved";
-  severity: "minor" | "major" | "critical";
+  status: IncidentStatus;
+  severity: IncidentSeverity;
   started_at: string;
   resolved_at: string | null;
   services_affected: string[];
@@ -293,3 +296,129 @@ export function formatLatency(ms: number | null): string {
   if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`;
   return `${Math.round(ms)}ms`;
 }
+
+/** Rolling latency percentiles for a service. */
+export interface LatencyPercentiles {
+  p50: number; // median latency in ms
+  p95: number; // 95th percentile latency in ms
+  p99: number; // 99th percentile latency in ms
+}
+
+/** Compute rolling latency percentiles (p50, p95, p99) from a list of latency samples. */
+export function computeLatencyPercentiles(samples: (number | null)[]): LatencyPercentiles {
+  // Filter out null samples
+  const validSamples = samples.filter((s): s is number => s !== null);
+  
+  if (validSamples.length === 0) {
+    return { p50: 0, p95: 0, p99: 0 };
+  }
+  
+  // Sort samples
+  const sorted = [...validSamples].sort((a, b) => a - b);
+  const n = sorted.length;
+  
+  // Helper to compute percentile using linear interpolation
+  const percentile = (arr: number[], p: number): number => {
+    const k = (p / 100) * (arr.length - 1);
+    const f = Math.floor(k);
+    const c = Math.ceil(k);
+    if (f === c) return arr[Math.round(k)];
+    const d = arr[c] - arr[f];
+    return arr[f] + d * (k - f);
+  };
+  
+  return {
+    p50: percentile(sorted, 50),
+    p95: percentile(sorted, 95),
+    p99: percentile(sorted, 99),
+  };
+}
+
+/**
+ * Interface for a persistence store for probe samples and incidents.
+ * Implementations can use SQLite, Postgres, or any time-series database.
+ */
+export interface PersistenceStore {
+  /** Save a probe sample. */
+  saveProbeSample(sample: PersistedProbeSample): Promise<void>;
+  
+  /** Get the last N probe samples for a service. */
+  getProbeSamples(serviceId: string, limit: number): Promise<PersistedProbeSample[]>;
+  
+  /** Get rolling latency percentiles for a service. */
+  getLatencyPercentiles(serviceId: string, windowDays: number): Promise<LatencyPercentiles>;
+  
+  /** Save an incident record. */
+  saveIncidentRecord(incident: IncidentRecord): Promise<void>;
+  
+  /** Get the last N incident records. */
+  getIncidentRecords(limit: number): Promise<IncidentRecord[]>;
+  
+  /** Update an incident record (PATCH). */
+  updateIncidentRecord(incidentId: string, updates: Partial<IncidentRecord>): Promise<void>;
+}
+
+/** A persisted probe sample stored in the database. */
+export interface PersistedProbeSample {
+  id: string;
+  service_id: string;
+  status: ServiceStatus;
+  latency_ms: number | null;
+  http_status: number | null;
+  checked_at: string;
+}
+
+/** Default in-memory implementation (for prototype/demo purposes). */
+class InMemoryStore implements PersistenceStore {
+  private samples: Map<string, PersistedProbeSample[]> = new Map();
+  private incidents: IncidentRecord[] = [];
+  
+  async saveProbeSample(sample: PersistedProbeSample): Promise<void> {
+    if (!this.samples.has(sample.service_id)) {
+      this.samples.set(sample.service_id, []);
+    }
+    const serviceSamples = this.samples.get(sample.service_id)!;
+    // Keep only last 259200 samples (90 days of minute-level samples)
+    serviceSamples.push(sample);
+    if (serviceSamples.length > 259200) {
+      serviceSamples.shift();
+    }
+  }
+  
+  async getProbeSamples(serviceId: string, limit: number): Promise<PersistedProbeSample[]> {
+    const serviceSamples = this.samples.get(serviceId) ?? [];
+    return serviceSamples.slice(-limit);
+  }
+  
+  async getLatencyPercentiles(serviceId: string, windowDays: number): Promise<LatencyPercentiles> {
+    const serviceSamples = this.samples.get(serviceId) ?? [];
+    // Get samples from the last windowDays * 1440 (minute-level) or 24 (hour-level)
+    const minuteSamples = serviceSamples
+      .filter((s) => new Date().getTime() - new Date(s.checked_at).getTime() < windowDays * 24 * 60 * 60 * 1000)
+      .map((s) => s.latency_ms)
+      .filter((s): s is number => s !== null);
+    
+    return computeLatencyPercentiles(minuteSamples);
+  }
+  
+  async saveIncidentRecord(incident: IncidentRecord): Promise<void> {
+    this.incidents.push(incident);
+    // Keep only last 100 incidents
+    if (this.incidents.length > 100) {
+      this.incidents = this.incidents.slice(-100);
+    }
+  }
+  
+  async getIncidentRecords(limit: number): Promise<IncidentRecord[]> {
+    return this.incidents.slice(-limit);
+  }
+  
+  async updateIncidentRecord(incidentId: string, updates: Partial<IncidentRecord>): Promise<void> {
+    const idx = this.incidents.findIndex((i) => i.id === incidentId);
+    if (idx >= 0) {
+      this.incidents[idx] = { ...this.incidents[idx], ...updates } as IncidentRecord;
+    }
+  }
+}
+
+export const persistenceStore = new InMemoryStore();

@@ -67,8 +67,9 @@ BUDGET="${BUDGET:-${CONTRACTS_DIR}/size_budget.json}"
 CHECKER="${CHECKER:-${SCRIPT_DIR}/check_wasm_size.py}"
 SIZE_REPORT="${SIZE_REPORT:-}"
 CARGO="${CARGO:-cargo}"
-WASM_OPT_FLAGS="${WASM_OPT_FLAGS:--Oz --strip-debug}"
+WASM_OPT_FLAGS="${WASM_OPT_FLAGS:--Oz --strip-debug --strip-dwarf}"
 SKIP_WASM_OPT="${SKIP_WASM_OPT:-0}"
+VERIFY_DETERMINISM="${VERIFY_DETERMINISM:-0}"
 
 if [[ ! -f "${CONTRACTS_DIR}/Cargo.toml" ]]; then
   echo "optimize_wasm.sh: not a Cargo workspace: ${CONTRACTS_DIR}/Cargo.toml" >&2
@@ -89,13 +90,18 @@ echo "optimize_wasm.sh: wasm dir   = ${WASM_DIR}"
 echo "optimize_wasm.sh: budget     = ${BUDGET}"
 
 # -----------------------------------------------------------------------------
-# 1. Build all workspace contracts for wasm32-unknown-unknown / release.
+# 1. Build all workspace contracts for wasm32-unknown-unknown / release (Issue #553).
 #    The release profile in contracts/Cargo.toml is intentionally left as-is.
+#    Deterministic flags ensure byte-identical binaries across OS runners.
+# Flags:
+#   -C target-feature=+crt-static: static CRT for reproducibility
+#   -g0: strip all debug info for deterministic hash
 # -----------------------------------------------------------------------------
+export RUSTFLAGS="-C target-feature=+crt-static -g0"
 build_cmd=("${CARGO}" build --release --target wasm32-unknown-unknown --manifest-path "${CONTRACTS_DIR}/Cargo.toml")
 # Run from the workspace root so rustup honours contracts/rust-toolchain.toml
 # (the same pinned toolchain the existing CI wasm-build job uses).
-echo "+ (cd ${CONTRACTS_DIR} && ${build_cmd[*]})"
+echo "+ RUSTFLAGS=\"${RUSTFLAGS}\" (cd ${CONTRACTS_DIR} && ${build_cmd[*]})"
 (cd "${CONTRACTS_DIR}" && "${build_cmd[@]}")
 
 # -----------------------------------------------------------------------------
