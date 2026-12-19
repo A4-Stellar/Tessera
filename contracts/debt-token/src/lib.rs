@@ -433,7 +433,7 @@ impl DebtTokenAmortization {
             .instance()
             .set(&DataKey::LastDelinquencyTime, &now);
 
-        Self::start_dutch_auction(&env, admin, start_price, end_price, duration_seconds, total);
+        Self::start_dutch_auction(env.clone(), admin, start_price, end_price, duration_seconds, total);
         env.events()
             .publish((Symbol::new(&env, "default_auction_triggered"),), ());
     }
@@ -456,10 +456,12 @@ impl DebtTokenAmortization {
     ) -> bool {
         let compliance: Option<Address> = env.storage().instance().get(&DataKey::ComplianceAddress);
         if let Some(comp) = compliance {
-            let client = soroban_sdk::Address::client(&comp);
-            let result: Result<bool, soroban_sdk::Error> =
-                client.try_invoke_contract_check_auth(&env, &from, &to);
-            result.is_ok()
+            // Both parties must be approved by the compliance contract.
+            let allowed = |who: &Address| -> bool {
+                let args: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::IntoVal::into_val(&(who.clone(),), &env);
+                env.invoke_contract(&comp, &Symbol::new(&env, "is_allowed"), args)
+            };
+            allowed(&from) && allowed(&to)
         } else {
             true
         }

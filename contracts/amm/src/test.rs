@@ -363,3 +363,116 @@ fn round_trip_swap_never_creates_value() {
     let back = s.client.swap(&s.trader, &false, &first.amount_out, &up, &10);
     assert!(back.amount_out < 50_000, "round trip returned {}", back.amount_out);
 }
+
+// --- Flash swaps -----------------------------------------------------------
+
+#[contracttype]
+#[derive(Clone)]
+enum BorrowerKey {
+    Mode,
+}
+
+/// 0 = repay principal + fee, 1 = keep the tokens, 2 = try a nested flash swap.
+#[contract]
+struct FlashBorrower;
+
+#[contractimpl]
+impl FlashBorrower {
+    pub fn set_mode(env: Env, mode: u32) {
+        env.storage().instance().set(&BorrowerKey::Mode, &mode);
+    }
+
+    pub fn on_flash_swap(
+        env: Env,
+        pool: Address,
+        token: Address,
+        amount: i128,
+        fee: i128,
+        _data: soroban_sdk::Bytes,
+    ) {
+        let mode: u32 = env.storage().instance().get(&BorrowerKey::Mode).unwrap_or(0);
+        let me = env.current_contract_address();
+        match mode {
+            0 => MockTokenClient::new(&env, &token).transfer(&me, &pool, &(amount + fee)),
+            2 => {
+                ConcentratedLiquidityAmmClient::new(&env, &pool).flash_swap(
+                    &me,
+                    &true,
+                    &1,
+                    &soroban_sdk::Bytes::new(&env),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flash_setup<'a>(mode: u32) -> (Setup<'a>, Address) {
+    let s = setup();
+    s.client
+        .add_liquidity(&s.lp, &-1000, &1000, &5_000_000, &5_000_000);
+    let borrower = s.env.register(FlashBorrower, ());
+    FlashBorrowerClient::new(&s.env, &borrower).set_mode(&mode);
+    s.token_b.mint(&borrower, &1_000);
+    (s, borrower)
+}
+
+#[test]
+fn flash_swap_repaid_with_fee_grows_reserves() {
+    let (s, borrower) = flash_setup(0);
+    let pool = s.client.address.clone();
+    let balance_before = s.token_b.balance(&pool);
+    let reserve_before = s.client.pool_state().reserve_b;
+
+    let fee = s
+        .client
+        .flash_swap(&borrower, &true, &100_000, &soroban_sdk::Bytes::new(&s.env));
+
+    assert_eq!(fee, 300); // 30 bps of 100 000
+    assert_eq!(s.token_b.balance(&pool), balance_before + fee);
+    assert_eq!(s.client.pool_state().reserve_b, reserve_before + fee);
+    assert_eq!(s.token_b.balance(&borrower), 1_000 - fee);
+}
+
+#[test]
+fn flash_swap_fee_rounds_up() {
+    let (s, borrower) = flash_setup(0);
+    let fee = s
+        .client
+        .flash_swap(&borrower, &true, &1, &soroban_sdk::Bytes::new(&s.env));
+    assert_eq!(fee, 1);
+}
+
+#[test]
+fn unrepaid_flash_swap_reverts_and_keeps_pool_funds() {
+    let (s, borrower) = flash_setup(1);
+    let pool = s.client.address.clone();
+    let balance_before = s.token_b.balance(&pool);
+
+    let result = s
+        .client
+        .try_flash_swap(&borrower, &true, &100_000, &soroban_sdk::Bytes::new(&s.env));
+
+    assert!(result.is_err(), "a flash swap that is not repaid must fail");
+    assert_eq!(s.token_b.balance(&pool), balance_before);
+    assert_eq!(s.token_b.balance(&borrower), 1_000);
+}
+
+#[test]
+fn nested_flash_swap_is_rejected() {
+    let (s, borrower) = flash_setup(2);
+    let result = s
+        .client
+        .try_flash_swap(&borrower, &true, &100_000, &soroban_sdk::Bytes::new(&s.env));
+    assert!(result.is_err());
+}
+
+#[test]
+fn flash_swap_cannot_exceed_reserves() {
+    let (s, borrower) = flash_setup(0);
+    let reserve = s.client.pool_state().reserve_b;
+    let result = s
+        .client
+        .try_flash_swap(&borrower, &true, &(reserve + 1), &soroban_sdk::Bytes::new(&s.env));
+    assert!(result.is_err());
+}

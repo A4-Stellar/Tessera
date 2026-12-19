@@ -27,7 +27,7 @@ mod test;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env, IntoVal, Symbol, Val, Vec,
+    Address, Bytes, Env, IntoVal, Symbol, Val, Vec,
 };
 
 use math::{
@@ -125,7 +125,7 @@ pub struct SwapResult {
 pub struct Observation {
     pub timestamp: u64,
     pub tick_cumulative: i128,
-    pub seconds_per_liquidity_cumulative: u128,
+    pub secs_per_liq_cumulative: u128,
 }
 
 #[contracttype]
@@ -853,71 +853,63 @@ impl ConcentratedLiquidityAmm {
     // Flash Swaps
     // ------------------------------------------------------------------
 
-    /// Execute a flash swap: lender provides tokens, callback repays + fee.
+    /// Flash swap: lend `amount` of one pool token to `recipient` for the
+    /// duration of this call. The pool sends the tokens, invokes
+    /// `recipient.on_flash_swap(pool, token, amount, fee, data)`, then requires
+    /// its token balance to have grown by at least `fee`; otherwise the whole
+    /// call (including the transfer) reverts. The fee accrues to the reserves.
     pub fn flash_swap(
         env: Env,
         recipient: Address,
         zero_for_one: bool,
         amount: i128,
-    ) -> (i128, i128) {
+        data: Bytes,
+    ) -> i128 {
         Self::check_compliance(&env, &recipient);
         if amount <= 0 {
             panic_with_error!(env, Error::InvalidAmount);
         }
-
-        let (token_out, reserve_out) = if zero_for_one {
-            (Self::token_b(&env), Self::reserve_out(&env, zero_for_one))
-        } else {
-            (Self::token_a(&env), Self::reserve_out(&env, zero_for_one))
-        };
-
-        if amount > reserve_out {
+        // One flash swap at a time: the callback must not start another.
+        if env.storage().instance().has(&DataKey::FlashLoanActive) {
+            panic_with_error!(env, Error::FlashLoanCallbackFailed);
+        }
+        if amount > Self::reserve_out(&env, zero_for_one) {
             panic_with_error!(env, Error::InsufficientLiquidity);
         }
 
-        env.storage()
-            .instance()
-            .set(&DataKey::FlashLoanActive, &true);
-
-        token::Client::new(&env, &token_out).transfer(
-            &env.current_contract_address(),
-            &recipient,
-            &amount,
-        );
-
+        let token_out = if zero_for_one { Self::token_b(&env) } else { Self::token_a(&env) };
+        let pool = env.current_contract_address();
+        let client = token::Client::new(&env, &token_out);
+        // Fee rounds up so no loan is free.
         let fee_bps = Self::fee_bps(&env) as u128;
-        let fee = mul_div(&env, amount.abs() as u128, fee_bps, BPS_SCALE) as i128;
-        let min_repay = amount + fee;
+        let fee = (amount as u128)
+            .checked_mul(fee_bps)
+            .map(|v| v.div_ceil(BPS_SCALE))
+            .and_then(|v| i128::try_from(v).ok())
+            .unwrap_or_else(|| panic_with_error!(env, Error::Overflow));
 
-        env.events()
-            .publish((Symbol::new(&env, "flash_swap_start"),), (zero_for_one, amount, fee));
+        let balance_before = client.balance(&pool);
+        env.storage().instance().set(&DataKey::FlashLoanActive, &true);
+        client.transfer(&pool, &recipient, &amount);
 
-        (amount, fee)
-    }
+        let args: Vec<Val> =
+            (pool.clone(), token_out.clone(), amount, fee, data).into_val(&env);
+        env.invoke_contract::<()>(&recipient, &Symbol::new(&env, "on_flash_swap"), args);
 
-    /// Complete flash swap: verify full repayment + fee and clean up.
-    pub fn complete_flash_swap(env: Env, min_repay: i128, zero_for_one: bool) {
-        let is_active: Option<bool> = env.storage().instance().get(&DataKey::FlashLoanActive);
-        if is_active != Some(true) {
-            panic_with_error!(env, Error::FlashLoanCallbackFailed);
-        }
-
-        let (token_in, reserve_in) = if zero_for_one {
-            (Self::token_a(&env), env.storage().instance().get(&DataKey::ReserveA).unwrap_or(0))
-        } else {
-            (Self::token_b(&env), env.storage().instance().get(&DataKey::ReserveB).unwrap_or(0))
-        };
-
-        if reserve_in < min_repay {
+        // Repayment is checked against the pool's real balance, never a caller value.
+        if client.balance(&pool) < balance_before + fee {
             panic_with_error!(env, Error::FlashLoanNotRepaid);
         }
-
-        env.storage()
-            .instance()
-            .remove(&DataKey::FlashLoanActive);
+        env.storage().instance().remove(&DataKey::FlashLoanActive);
+        if zero_for_one {
+            Self::adjust_reserves(&env, 0, fee);
+        } else {
+            Self::adjust_reserves(&env, fee, 0);
+        }
 
         env.events()
-            .publish((Symbol::new(&env, "flash_swap_complete"),), (zero_for_one, min_repay));
+            .publish((Symbol::new(&env, "flash_swap"), recipient), (zero_for_one, amount, fee));
+        fee
     }
 
     // ------------------------------------------------------------------
