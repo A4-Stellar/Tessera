@@ -1,0 +1,133 @@
+name: Pulumi Infrastructure
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "infrastructure/pulumi/**"
+      - ".github/workflows/pulumi.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: pulumi-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: infrastructure/pulumi
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  deploy-dev:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - uses: pulumi/setup-pulumi@v2
+      - run: npm ci
+      - name: Configure state backend and stack
+        env:
+          PULUMI_STATE_BUCKET: ${{ secrets.PULUMI_STATE_BUCKET }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          CLOUD: ${{ vars.PULUMI_CLOUD }}
+        run: |
+          pulumi login "s3://${PULUMI_STATE_BUCKET}"
+          pulumi stack select dev || pulumi stack init dev
+          pulumi config set cloud "$CLOUD" --stack dev --non-interactive
+          pulumi config set dbPassword "$DB_PASSWORD" --secret --stack dev --non-interactive
+      - name: Detect dev drift
+        run: pulumi refresh --stack dev --yes --expect-no-changes
+      - name: Deploy dev
+        run: pulumi up --stack dev --yes
+
+  test-dev:
+    needs: deploy-dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - uses: pulumi/setup-pulumi@v2
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: pulumi test
+
+  deploy-staging:
+    needs: test-dev
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - uses: pulumi/setup-pulumi@v2
+      - run: npm ci
+      - name: Configure state backend and stack
+        env:
+          PULUMI_STATE_BUCKET: ${{ secrets.PULUMI_STATE_BUCKET }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          CLOUD: ${{ vars.PULUMI_CLOUD }}
+        run: |
+          pulumi login "s3://${PULUMI_STATE_BUCKET}"
+          pulumi stack select staging || pulumi stack init staging
+          pulumi config set cloud "$CLOUD" --stack staging --non-interactive
+          pulumi config set dbPassword "$DB_PASSWORD" --secret --stack staging --non-interactive
+      - name: Detect staging drift
+        run: pulumi refresh --stack staging --yes --expect-no-changes
+      - name: Deploy staging
+        run: pulumi up --stack staging --yes
+
+  deploy-prod:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: infrastructure/pulumi/package-lock.json
+      - uses: pulumi/setup-pulumi@v2
+      - run: npm ci
+      - name: Configure state backend and stack
+        env:
+          PULUMI_STATE_BUCKET: ${{ secrets.PULUMI_STATE_BUCKET }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          CLOUD: ${{ vars.PULUMI_CLOUD }}
+        run: |
+          pulumi login "s3://${PULUMI_STATE_BUCKET}"
+          pulumi stack select prod || pulumi stack init prod
+          pulumi config set cloud "$CLOUD" --stack prod --non-interactive
+          pulumi config set dbPassword "$DB_PASSWORD" --secret --stack prod --non-interactive
+      - name: Detect production drift
+        run: pulumi refresh --stack prod --yes --expect-no-changes
+      - name: Deploy production
+        run: pulumi up --stack prod --yes
