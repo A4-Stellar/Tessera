@@ -43,33 +43,61 @@ For a load test, generate cleartext h2 traffic through the pod veth (`h2load
 with `strace -ttt -T -f -e trace=read,write` samples; both are measured at the
 socket boundary and should agree within the 2 % measurement tolerance.
 
-## Network-Level XDP DDoS Mitigation & GeoIP Blocker (Issue #44 / #425)
+## Network-Level XDP DDoS Mitigation & GeoIP Blocker (Issue #44 / #425 / #97)
 
-`xdp_ddos_mitigator.c` + `xdp_ddos_loader.py` provide kernel line-rate defense-in-depth against volumetric DDoS:
+`xdp_ddos_mitigator.c` + `xdp_ddos_loader.py` + `upstream_sync.py` provide kernel line-rate defense-in-depth against volumetric DDoS:
 
-1. **SYN Flood Rate Limiting**:
-   - Uses a 1,000,000-entry BPF `LRU_HASH` map (`syn_rate_limit`) with a token bucket algorithm.
+1. **Dual-stack CIDR blocklists (IPv4 + IPv6)**:
+   - `blocklist_v4_lpm` and `blocklist_v6_lpm` are `BPF_MAP_TYPE_LPM_TRIE` maps. A blocked CIDR such as `198.51.100.0/24` or `2001:db8:bad::/48` is **one** trie entry matched by longest prefix (previously every host of a range was a separate hash entry).
+   - IPv6 packets are parsed (skipping up to 4 hop-by-hop / routing / destination-options headers) and SYN-limited per source in `syn_rate_limit_v6`.
+2. **SYN Flood Rate Limiting**:
+   - 1,000,000-entry BPF `LRU_HASH` maps (`syn_rate_limit`, `syn_rate_limit_v6`) with a token bucket algorithm.
    - Drops SYN packets when an IP's token bucket is exhausted, passing legitimate connections.
-2. **GeoIP Embargo Enforcement**:
+3. **SYN-cookie stateless challenge fallback**:
+   - A spoofed-source flood sends each SYN from a new address, so per-IP buckets never fill, but every new source costs an LRU slot and evicts existing buckets (including those of sources currently being rate-limited).
+   - When more than `NEW_SOURCE_SATURATION_THRESHOLD` new buckets are created in one second (`--syn-saturation-threshold`, default 50,000), the program enters **challenge mode**: SYNs from unseen sources are passed **without allocating state** and counted as `STAT_SYN_CHALLENGED`. Known sources keep their buckets.
+   - While challenge mode is active the loader sets `net.ipv4.tcp_syncookies=2` (applies to IPv4 and IPv6), so those SYNs are answered with stateless SYN cookies and only completed handshakes consume kernel state. The previous value is restored 30 s after challenge mode ends (`--no-syncookie-control` disables this).
+4. **GeoIP Embargo Enforcement** (IPv4):
    - Parses MaxMind GeoIP subnet datasets into BPF lookup tables to reject incoming packets from embargoed jurisdictions (`CU`, `IR`, `KP`, `SY`, `RU`).
-3. **gRPC Control Plane**:
-   - Exposes dynamic block/unblock RPCs (`BlockIp`, `UnblockIp`, `ListBlocked`, `GetStats`) allowing backend services to mitigate threats in real time.
-4. **Telemetry & Prometheus**:
-   - Drop events are streamed via `perf_event_array` (`drop_events`) and exposed as `tessera_xdp_dropped_packets_total{reason}` and `tessera_xdp_passed_packets_total{protocol}`.
-5. **Native Cloud Driver Execution**:
+5. **gRPC Control Plane**:
+   - `BlockIp`, `UnblockIp`, `ListBlocked`, `GetStats` accept IPv4 and IPv6 addresses/CIDRs. `BlockIp.push_upstream` also pushes the rule upstream.
+   - `SyncUpstream` and `GetUpstreamSyncStatus` push a CIDR to the edges and report per-sink totals, latency and deadline misses. The HTTP fallback exposes `POST /v1/control/sync-upstream` and `GET /v1/control/upstream-status`.
+6. **Upstream edge sync (Cloudflare / BGP FlowSpec)**:
+   - Drop events (both families) feed `SustainedAttackDetector`. A source prefix (/24 for IPv4, /64 for IPv6) with at least `--attack-drops-per-sec` drops (default 1000) in `--attack-sustain-sec` consecutive seconds (default 2) is blocked locally for an hour and pushed upstream once per 5-minute cooldown.
+   - `UpstreamSyncWorker` batches rules for 250 ms and delivers each within `--upstream-deadline` (default **5 s**), retrying 429/5xx/network errors with backoff. A rule not acknowledged by the deadline is counted in `tessera_xdp_upstream_deadline_misses_total`, and its `upstream_state` is `failed`.
+   - **Cloudflare IP Lists** (`--cloudflare`): adds/removes items on an account IP List through the Lists API. Configure with `CLOUDFLARE_API_TOKEN` (permission *Account Filter Lists: Edit*), `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_IP_LIST_ID`. Reference the list from a WAF custom rule, or for **Magic Transit** from a Magic Firewall rule (`ip.src in $<list name>`), so edge PoPs drop the traffic. Cloudflare accepts IPv4 /8–/32 and IPv6 /12–/64: longer IPv6 prefixes are widened to /64, and broader prefixes are not sent (reported as failed).
+   - **BGP FlowSpec** (`--flowspec-pipe <path|->`): writes ExaBGP API `announce` / `withdraw flow route` commands that discard TCP SYNs from the prefix (RFC 8955 / 8956; IPv6 uses `prefix/offset`).
+7. **Telemetry & Prometheus**:
+   - Drop events are streamed via `perf_event_array` (`drop_events`, now carrying the IPv6 source) and exposed as `tessera_xdp_dropped_packets_total{reason}` and `tessera_xdp_passed_packets_total{protocol}`.
+   - New: `tessera_xdp_blocked_prefixes{family}`, `tessera_xdp_syn_challenged_total`, `tessera_xdp_syn_challenge_mode`, `tessera_xdp_upstream_synced_total{sink}`, `tessera_xdp_upstream_failed_total{sink}`, `tessera_xdp_upstream_max_sync_latency_seconds{sink}`, `tessera_xdp_upstream_deadline_misses_total`.
+8. **Native Cloud Driver Execution**:
    - Runs in `XDP_DRV` native driver mode on cloud NICs for line-rate forwarding.
 
 ### Run it
 
 ```bash
 sudo ./xdp_ddos_loader.py --interface eth0 --mode drv --control-port 50051 --metrics-port 9104
+
+# With upstream sync to Cloudflare and an ExaBGP FlowSpec pipe
+export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_IP_LIST_ID=...
+sudo -E ./xdp_ddos_loader.py --interface eth0 --cloudflare --flowspec-pipe /run/exabgp/api.in
 ```
 
-### 10 Gbps SYN Flood Load Test
+Regenerate the gRPC stubs after changing `ddos_control.proto`:
 
 ```bash
-python3 infrastructure/ebpf/load_test_syn_flood.py
+python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. ddos_control.proto
 ```
+
+### SYN Flood Load Tests
+
+```bash
+python3 infrastructure/ebpf/load_test_syn_flood.py                       # all scenarios
+python3 infrastructure/ebpf/load_test_syn_flood.py --scenario spoofed-v6 # IPv6 spoofed sources, challenge off vs on
+python3 infrastructure/ebpf/load_test_syn_flood.py --scenario dual-stack # IPv6 /64 flood -> LPM block -> mock Cloudflare sync
+```
+
+All scenarios run against userspace mirrors of the kernel logic and an in-memory Cloudflare API mock. No root, no network access and no credentials are needed.
 
 ## Tokio executor poll-stall profiler (issue #648)
 

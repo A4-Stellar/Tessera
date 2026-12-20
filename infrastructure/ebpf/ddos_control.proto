@@ -7,12 +7,19 @@ service DdosControlService {
     rpc UnblockIp (UnblockIpRequest) returns (UnblockIpResponse);
     rpc ListBlocked (ListBlockedRequest) returns (ListBlockedResponse);
     rpc GetStats (GetStatsRequest) returns (GetStatsResponse);
+    // Push an already-blocked (or new) CIDR to the configured upstream edges
+    // (Cloudflare IP Lists / BGP FlowSpec) without waiting for the detector.
+    rpc SyncUpstream (SyncUpstreamRequest) returns (SyncUpstreamResponse);
+    rpc GetUpstreamSyncStatus (GetUpstreamSyncStatusRequest) returns (GetUpstreamSyncStatusResponse);
 }
 
 message BlockIpRequest {
+    // IPv4 or IPv6 address or CIDR (e.g. "198.51.100.0/24", "2001:db8::/48").
     string ip_or_cidr = 1;
     string reason = 2;
     uint32 ttl_seconds = 3;
+    // Also push the rule to upstream edges (Cloudflare / FlowSpec).
+    bool push_upstream = 4;
 }
 
 message BlockIpResponse {
@@ -41,6 +48,10 @@ message BlockedEntry {
     string reason = 2;
     uint64 blocked_at_ns = 3;
     uint64 expires_at_ns = 4;
+    // 4 or 6
+    uint32 ip_version = 5;
+    // "", "queued", "synced" or "failed"
+    string upstream_state = 6;
 }
 
 message ListBlockedResponse {
@@ -58,4 +69,40 @@ message GetStatsResponse {
     uint64 dynamic_dropped = 5;
     uint64 other_passed = 6;
     uint32 active_rate_limit_entries = 7;
+    uint64 syn_challenged = 8;
+    uint64 ipv6_packets = 9;
+    bool challenge_mode_active = 10;
+    uint32 blocked_ipv4_prefixes = 11;
+    uint32 blocked_ipv6_prefixes = 12;
+}
+
+message SyncUpstreamRequest {
+    string ip_or_cidr = 1;
+    string reason = 2;
+}
+
+message SyncUpstreamResponse {
+    bool accepted = 1;
+    string message = 2;
+    // Prefix actually pushed (may be widened, e.g. IPv6 to /64 for Cloudflare).
+    string upstream_prefix = 3;
+}
+
+message GetUpstreamSyncStatusRequest {}
+
+message UpstreamSinkStatus {
+    string name = 1;
+    uint64 synced_total = 2;
+    uint64 failed_total = 3;
+    double last_sync_latency_seconds = 4;
+    double max_sync_latency_seconds = 5;
+    string last_error = 6;
+}
+
+message GetUpstreamSyncStatusResponse {
+    bool enabled = 1;
+    uint32 queue_depth = 2;
+    double deadline_seconds = 3;
+    uint64 deadline_misses = 4;
+    repeated UpstreamSinkStatus sinks = 5;
 }
