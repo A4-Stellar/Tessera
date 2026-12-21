@@ -45,6 +45,9 @@ KMS_KEY_ID="${KMS_KEY_ID:-}"
 GPG_PUBLIC_KEY_FILE="${GPG_PUBLIC_KEY_FILE:-}"
 GPG_RECIPIENT_FINGERPRINT="${GPG_RECIPIENT_FINGERPRINT:-}"
 BACKUP_WORK_DIR="${BACKUP_WORK_DIR:-${TMPDIR:-/tmp}}"
+MIRROR_PROVIDER="${MIRROR_PROVIDER:-}"
+MIRROR_BUCKET="${MIRROR_BUCKET:-}"
+MIRROR_KMS_KEY_ID="${MIRROR_KMS_KEY_ID:-}"
 
 log() {
   local level="$1"; shift
@@ -153,6 +156,20 @@ upload() {
   log INFO "uploaded ${BACKUP_PROVIDER}://${BACKUP_BUCKET}/${OBJECT_KEY}"
 }
 
+# Copy ciphertext only between isolated clouds.  The destination KMS key is
+# deliberately different; neither cloud receives the other cloud's key.
+mirror_backup() {
+  [[ -n "$MIRROR_PROVIDER" ]] || return 0
+  [[ -n "$MIRROR_BUCKET" && -n "$MIRROR_KMS_KEY_ID" ]] || die "MIRROR_BUCKET and MIRROR_KMS_KEY_ID are required together"
+  case "$MIRROR_PROVIDER" in
+    gcs) gcloud storage cp "$ARCHIVE" "${ARCHIVE}.sha256" "gs://${MIRROR_BUCKET}/${OBJECT_KEY%/*}/" --encryption-key="$MIRROR_KMS_KEY_ID" --no-clobber --quiet ;;
+    s3) aws s3 cp "$ARCHIVE" "s3://${MIRROR_BUCKET}/${OBJECT_KEY}" --sse aws:kms --sse-kms-key-id "$MIRROR_KMS_KEY_ID" --checksum-algorithm SHA256 >/dev/null
+        aws s3 cp "${ARCHIVE}.sha256" "s3://${MIRROR_BUCKET}/${OBJECT_KEY}.sha256" --sse aws:kms --sse-kms-key-id "$MIRROR_KMS_KEY_ID" --checksum-algorithm SHA256 >/dev/null ;;
+    *) die "MIRROR_PROVIDER must be s3 or gcs" ;;
+  esac
+  log INFO "mirrored ${OBJECT_KEY} to isolated ${MIRROR_PROVIDER} vault with destination KMS key"
+}
+
 # S3 applies the bucket default per object version; confirm it actually took
 # effect. GCS enforces the locked bucket policy on every object by design.
 verify_object_lock() {
@@ -184,6 +201,7 @@ main() {
   prepare_keyring
   dump_and_encrypt
   upload
+  mirror_backup
   verify_object_lock
   log INFO "backup complete: ${BACKUP_PROVIDER}://${BACKUP_BUCKET}/${OBJECT_KEY}"
 }

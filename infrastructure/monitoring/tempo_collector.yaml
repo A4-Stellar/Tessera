@@ -120,7 +120,7 @@ data:
 
       # Tail-based sampling (Issue #472). Policies are OR-ed: a trace is kept
       # when any policy samples it. Errors, HTTP 5xx and slow traces (>500ms)
-      # are always kept; the remaining traces are rate limited to 100 spans/s.
+      # are always kept; clean traces use a 1% baseline.
       tail_sampling:
         decision_wait: 10s
         num_traces: 100000
@@ -142,11 +142,11 @@ data:
           - name: keep-slow-traces
             type: latency
             latency:
-              threshold_ms: 500
-          - name: rate-limit-successful
-            type: rate_limiting
-            rate_limiting:
-              spans_per_second: 100
+              threshold_ms: 100
+          - name: baseline-1pct
+            type: probabilistic
+            probabilistic:
+              sampling_percentage: 1
 
       batch:
         timeout: 2s

@@ -10,7 +10,7 @@
   ],
   "uid": "tessera-api-slo",
   "title": "Tessera API — SLOs & Error Budgets",
-  "description": "Availability (>= 99.9%) and latency (p99 < 100 ms) SLOs with 30-day error budgets and multi-window burn rates (issue #312). Requires infrastructure/monitoring/slo_rules.yml.",
+  "description": "Availability (>= 99.9%) and latency (p99 < 100 ms) SLOs with 30-day error budgets and multi-window burn rates (issue #312). Trace exemplars link Prometheus p99 spikes to Tempo. Requires infrastructure/monitoring/slo_rules.yml.",
   "tags": [
     "tessera",
     "slo",
@@ -21,6 +21,14 @@
   "version": 2,
   "editable": true,
   "graphTooltip": 1,
+  "fieldConfig": {
+    "defaults": {
+      "custom": {
+        "exemplars": true
+      }
+    },
+    "overrides": []
+  },
   "refresh": "1m",
   "time": {
     "from": "now-7d",

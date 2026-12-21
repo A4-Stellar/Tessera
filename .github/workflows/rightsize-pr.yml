@@ -1,0 +1,33 @@
+name: Weekly rightsizing recommendations
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate 14-day recommendations
+        env:
+          PROMETHEUS_URL: ${{ secrets.PROMETHEUS_URL }}
+        run: python infrastructure/scripts/rightsize_analyzer.py --output-json /tmp/rightsize.json --output-md /tmp/rightsize.md --output-patch infrastructure/scripts/recommended_patches.yaml
+      - name: Open GitOps PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="automation/rightsize-$(date -u +%Y%m%d)"
+          git switch -c "$branch"
+          git add infrastructure/scripts/recommended_patches.yaml
+          git diff --cached --quiet && exit 0
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git commit -m "chore: apply weekly resource rightsizing recommendations"
+          git push --force-with-lease origin "$branch"
+          gh pr create --title "chore: weekly resource rightsizing" --body "Automated 14-day p99 recommendations. Review projected cost delta and SLO safety margin before merge." --head "$branch" --base main || true

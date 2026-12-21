@@ -12,6 +12,8 @@ import math
 import os
 import re
 import sys
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -71,6 +73,10 @@ class ContainerUsageProfile:
     current_memory_limit_mib: float
     cpu_usage_cores: MetricTimeSeries = field(default_factory=MetricTimeSeries)
     memory_usage_mib: MetricTimeSeries = field(default_factory=MetricTimeSeries)
+    # Signals from kube-state-metrics/VPA.  These are deliberately optional so
+    # offline report generation remains deterministic.
+    oom_kills: int = 0
+    cpu_throttling_pct: float = 0.0
 
 
 @dataclass
@@ -117,6 +123,25 @@ class FinOpsReport:
     total_monthly_savings_usd: float
     overall_savings_percentage: float
     workloads: List[WorkloadAnalysisResult] = field(default_factory=list)
+
+
+def query_prometheus(base_url: str, promql: str, *, timeout: int = 10) -> List[Dict[str, Any]]:
+    """Return Prometheus instant-query samples without adding a client dependency."""
+    url = f"{base_url.rstrip('/')}/api/v1/query?{urlencode({'query': promql})}"
+    with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
+        payload = json.load(response)
+    if payload.get("status") != "success":
+        raise RuntimeError(f"Prometheus query failed: {payload.get('error', 'unknown error')}")
+    return payload.get("data", {}).get("result", [])
+
+
+def vpa_recommendation(sample: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    """Extract CPU cores and memory MiB from a VPA recommendation sample."""
+    value = sample.get("value") or sample.get("values", [[0, "0"]])[-1]
+    try:
+        return parse_cpu_to_cores(str(value[1])), None
+    except (IndexError, TypeError, ValueError):
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +268,20 @@ class RightSizeAnalyzer:
             memory_limit_k8s=format_memory_k8s(rec_mem_lim),
         )
 
+        # Never downsize a workload with a recent OOMKill or sustained CPU
+        # throttling.  Keep the measured recommendation, but add headroom so
+        # the generated GitOps patch is safe to apply automatically.
+        if profile.oom_kills > 0:
+            rec.memory_request_mib = max(rec.memory_request_mib, profile.current_memory_request_mib)
+            rec.memory_limit_mib = max(rec.memory_limit_mib, profile.current_memory_limit_mib * 1.25)
+            rec.memory_request_k8s = format_memory_k8s(rec.memory_request_mib)
+            rec.memory_limit_k8s = format_memory_k8s(rec.memory_limit_mib)
+        if profile.cpu_throttling_pct >= 5.0:
+            rec.cpu_request_cores = max(rec.cpu_request_cores, profile.current_cpu_request_cores)
+            rec.cpu_limit_cores = max(rec.cpu_limit_cores, profile.current_cpu_limit_cores * 1.10)
+            rec.cpu_request_k8s = format_cpu_k8s(rec.cpu_request_cores)
+            rec.cpu_limit_k8s = format_cpu_k8s(rec.cpu_limit_cores)
+
         # Classification of provisioning state:
         curr_cpu_req = profile.current_cpu_request_cores
         curr_mem_req = profile.current_memory_request_mib
@@ -271,6 +310,10 @@ class RightSizeAnalyzer:
         savings_pct = round((savings / current_cost * 100.0), 1) if current_cost > 0 else 0.0
 
         recommendations = []
+        if profile.oom_kills > 0:
+            recommendations.append(f"OOMKill protection: retain at least the current memory request and add 25% limit headroom ({profile.oom_kills} recent OOMKills).")
+        if profile.cpu_throttling_pct >= 5.0:
+            recommendations.append(f"CPU throttling protection: retain the current request ({profile.cpu_throttling_pct:.1f}% throttled).")
         if status in [ProvisioningStatus.IDLE, ProvisioningStatus.SEVERELY_OVERPROVISIONED]:
             recommendations.append(
                 f"Container is {status.value}: Downscale CPU from {format_cpu_k8s(curr_cpu_req)} to {rec.cpu_request_k8s} and RAM from {format_memory_k8s(curr_mem_req)} to {rec.memory_request_k8s} to save ${savings:.2f}/mo ({savings_pct:.0f}%)."

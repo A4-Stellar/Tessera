@@ -2,7 +2,7 @@
 #
 # Intended to run as a Kubernetes DaemonSet (one collector per node) in each
 # region.  All regions forward spans to Grafana Tempo via OTLP/gRPC.  Tail
-# sampling keeps 100% of traces that contain an error span and 5% of clean
+# sampling keeps 100% of errors and traces slower than 100ms, with 1% clean
 # "happy-path" traces.
 
 receivers:
@@ -46,7 +46,8 @@ processors:
   #
   # Rules (evaluated in order, first match wins):
   #   1. Keep 100% of traces that contain at least one error span.
-  #   2. Keep 5% of all other (happy-path) traces.
+  #   2. Keep 100% of traces slower than 100ms.
+  #   3. Keep 1% of all other (happy-path) traces.
   # -------------------------------------------------------------------------
   tail_sampling:
     decision_wait: 10s
@@ -58,10 +59,15 @@ processors:
         status_code:
           status_codes: [ERROR]
 
-      - name: happy-path-5pct
+      - name: slow-traces
+        type: latency
+        latency:
+          threshold_ms: 100
+
+      - name: happy-path-1pct
         type: probabilistic
         probabilistic:
-          sampling_percentage: 5
+          sampling_percentage: 1
 
   # Memory guard — drop oldest spans when the collector reaches 80% of
   # GOMEMLIMIT so it does not OOM during traffic spikes.
