@@ -148,6 +148,8 @@ pub struct RestartStuckIndexer {
     pub lag_alerts: Vec<String>,
     pub poll_interval: Duration,
     pub timeout: Duration,
+    /// Refuse a restart when it would drop below this healthy replica floor.
+    pub min_available: u32,
     /// Produces the new annotation value (an RFC 3339 timestamp in
     /// production; injectable for deterministic tests).
     clock: Arc<dyn Fn() -> String + Send + Sync>,
@@ -161,6 +163,10 @@ impl RestartStuckIndexer {
             lag_alerts: vec!["HighIndexerLag".into(), "IndexerStalled".into()],
             poll_interval: Duration::from_secs(2),
             timeout: Duration::from_secs(60),
+            min_available: std::env::var("TRIAGE_MIN_AVAILABLE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             clock: Arc::new(|| chrono::Utc::now().to_rfc3339()),
         }
     }
@@ -207,6 +213,10 @@ impl RunbookStep for RestartStuckIndexer {
 
     async fn execute(&self, alert: &Alert) -> Result<StepSuccess, String> {
         let pods = self.workloads.pods(&self.deployment).await?;
+        let healthy = pods.iter().filter(|p| p.ready).count() as u32;
+        if healthy <= self.min_available {
+            return Err(format!("refusing restart: {healthy} healthy replicas <= min_available {}", self.min_available));
+        }
         let stuck: Vec<&str> = pods
             .iter()
             .filter(|p| is_stuck(p))

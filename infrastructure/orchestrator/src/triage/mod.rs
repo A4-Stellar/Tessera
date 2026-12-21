@@ -32,6 +32,7 @@
 
 pub mod actions;
 pub mod backends;
+pub mod guardrails;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -382,6 +383,10 @@ pub struct TriagePolicy {
     /// Time budget for a whole runbook. Steps that would start after it is
     /// spent are skipped.
     pub runbook_budget: Duration,
+    /// Minimum interval between remediation actions for the same service.
+    pub min_action_interval: Duration,
+    /// When true, record intent/audit but never mutate a backend.
+    pub dry_run: bool,
 }
 
 impl Default for TriagePolicy {
@@ -390,6 +395,8 @@ impl Default for TriagePolicy {
             cooldown: Duration::from_secs(10 * 60),
             // Issue #474: corrective action within 90 s of the P1 alert.
             runbook_budget: Duration::from_secs(90),
+            min_action_interval: Duration::from_secs(300),
+            dry_run: std::env::var("TRIAGE_DRY_RUN").map(|v| v == "true").unwrap_or(false),
         }
     }
 }

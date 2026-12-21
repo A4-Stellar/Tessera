@@ -90,6 +90,15 @@ class TestRightSizeAnalyzer(unittest.TestCase):
         res = self.analyzer.analyze_container(profile)
         self.assertEqual(res.status, ProvisioningStatus.UNDERPROVISIONED.value)
 
+    def test_oomkill_does_not_downsize_memory(self):
+        profile = generate_synthetic_14d_profile("tessera-system", "api", "api", "overprovisioned")
+        profile.oom_kills = 1
+        profile.current_memory_request_mib = 2048
+        profile.current_memory_limit_mib = 4096
+        res = self.analyzer.analyze_container(profile)
+        self.assertGreaterEqual(parse_memory_to_mib(res.recommended_resources["memory_request"]), 2048)
+        self.assertTrue(any("OOMKill" in item for item in res.recommendations))
+
     def test_cost_calculation_math(self):
         # 1 vCPU and 1 GiB for 1 month
         cost = calculate_container_monthly_cost(1.0, 1024.0)
