@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 /// Migration that creates the backing table. Kept here so callers can run the
 /// schema bootstrap without reaching into `main.rs`.
-pub const MIGRATION_SQL: &str = include_str!("../db/migrations/0005_contract_event_schemas.sql");
+pub const MIGRATION_SQL: &str = include_str!("../db/migrations/0007_contract_event_schemas.sql");
 
 // ---------------------------------------------------------------------------
 // Errors

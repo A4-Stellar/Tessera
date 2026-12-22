@@ -36,7 +36,7 @@ use sqlx::PgPool;
 /// Migration that creates the backing table. Shared with the API so both
 /// processes agree on the schema of registered events.
 pub const MIGRATION_SQL: &str = concat!(
-    include_str!("../../../api/src/db/migrations/0005_contract_event_schemas.sql"),
+    include_str!("../../../api/src/db/migrations/0007_contract_event_schemas.sql"),
     // Global schema ids are allocated by PostgreSQL so every replica and the
     // Python SDK see the same id for a given registered schema. The API's
     // migration intentionally stays storage-agnostic; the registry service

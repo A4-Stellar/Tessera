@@ -220,7 +220,7 @@ async fn main() {
                 std::process::exit(1);
             }
             if let Err(error) = sqlx::raw_sql(include_str!(
-                "db/migrations/0005_contract_event_schemas.sql"
+                "db/migrations/0007_contract_event_schemas.sql"
             ))
             .execute(router.primary())
             .await

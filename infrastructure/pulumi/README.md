@@ -54,7 +54,43 @@ This stack provisions production-grade infrastructure across **AWS** and **GCP**
 - **Secrets Management**: GCP Secret Manager storing DB secrets and Soroban RPC credentials.
 - **Load Balancing**: Global external HTTPS Load Balancer with static IP allocation.
 
-### 3. Cloudflare DNS (`infrastructure/pulumi/index.ts`)
+### 3. Azure Stack (`infrastructure/pulumi/azure/index.ts`)
+- **Networking**: A dedicated 10.40.0.0/16 VNet with separate AKS, PostgreSQL
+  delegated, and private-endpoint subnets plus Azure Private DNS zones.
+- **Compute**: Private AKS cluster with Azure CNI, Calico network policy,
+  OIDC issuer, workload identity, and a system-assigned cluster identity.
+- **Database**: PostgreSQL Flexible Server 16 with public network access
+  disabled, delegated private networking, encryption, and automated backups.
+  pgvector is allowlisted through `azure.extensions=VECTOR`. TimescaleDB is not
+  enabled unconditionally because Azure availability and allowlisting vary by
+  region, PostgreSQL version, and service SKU; operators must verify and add it
+  explicitly when the selected service supports it.
+- **Cache**: Azure Cache for Redis with TLS 1.2 minimum, no non-TLS port, and
+  private endpoint connectivity.
+- **Secrets**: Azure Key Vault with public network access disabled, RBAC,
+  purge protection in production, private endpoint access, and AKS workload
+  identity least-privilege role assignment.
+
+Required Azure configuration:
+
+```bash
+pulumi config set azure-native:location eastus
+pulumi config set azure-native:tenantId <tenant-guid>
+pulumi config set --secret dbPassword <strong-random-password>
+pulumi config set cloud azure
+pulumi config set environment prod
+```
+
+Run local validation without cloud credentials:
+
+```bash
+cd infrastructure/pulumi
+npm ci
+npm run build
+npm test
+```
+
+### 4. Cloudflare DNS (`infrastructure/pulumi/index.ts`)
 - Managed DNS zone with weighted proxied CNAME records directing global client traffic to AWS ALB and GCP HTTPS LB.
 
 ---

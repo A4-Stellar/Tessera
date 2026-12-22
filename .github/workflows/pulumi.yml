@@ -28,6 +28,7 @@ jobs:
           cache-dependency-path: infrastructure/pulumi/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npm test
 
   deploy-dev:
     needs: validate

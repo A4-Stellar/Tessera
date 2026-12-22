@@ -110,7 +110,7 @@ Useful flags: `--assets`, `--holders`, `--seed`, `--compose-file`, `--print-only
 (no Docker needed), `--no-wait`. Tear down with `tessera sandbox stop --volumes`.
 
 Every request selects its tenant with `X-Sandbox-Tenant-ID`; Postgres RLS
-(`api/src/db/migrations/0005_sandbox_tenant_rls.sql`) makes cross-tenant data
+(`api/src/db/migrations/0008_sandbox_tenant_rls.sql`) makes cross-tenant data
 leakage impossible. Lifecycle endpoints:
 
 ```sh
