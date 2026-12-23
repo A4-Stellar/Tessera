@@ -1,12 +1,23 @@
 -- Migration 0004: Citus Horizontal Sharding of Analytics and Events Tables (Issue #43 / #424).
 -- Safely distributes analytics and event tables online on `asset_id` as the distribution column.
 
--- 1. Enable Citus extension if available in the PostgreSQL environment.
-CREATE EXTENSION IF NOT EXISTS citus;
+-- 1. Enable Citus extension only where the server has the Citus extension
+-- available. Azure Flexible Server and plain PostgreSQL omit Citus.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_available_extensions
+        WHERE name = 'citus'
+    ) THEN
+        EXECUTE 'CREATE EXTENSION IF NOT EXISTS citus';
+    END IF;
+END;
+$$;
 
 -- 2. Ensure `asset_id` exists on `events` table for horizontal partitioning.
 ALTER TABLE events ADD COLUMN IF NOT EXISTS asset_id BIGINT;
-CREATE INDEX IF NOT EXISTS idx_events_asset_id ON events (asset_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_asset_id ON events (asset_id);
 
 -- 3. Analytics table for real-time and aggregate metrics.
 CREATE TABLE IF NOT EXISTS analytics (

@@ -1,0 +1,28 @@
+{
+  "tables": [
+    "assets",
+    "holders",
+    "transactions",
+    "events",
+    "snapshot_history",
+    "asset_metric_windows",
+    "failed_events",
+    "analytics",
+    "tenant_rate_limits",
+    "asset_search_documents",
+    "contract_event_schema",
+    "sandbox_assets",
+    "sandbox_holders",
+    "sandbox_dividends",
+    "sandbox_resets",
+    "eigenda_da_proofs",
+    "anomaly_feedback",
+    "erasure_keyring"
+  ],
+  "exclusions": [
+    "sandbox_template_assets",
+    "sandbox_template_holders",
+    "sandbox_template_dividends"
+  ],
+  "exclusionReason": "Template tables are explicitly unscoped, disposable seeding inputs and are excluded from application-write traffic classification."
+}

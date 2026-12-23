@@ -48,6 +48,34 @@ cargo fmt             # Auto-format code (apply changes)
 
 Our CI runs these checks on every push (see `.github/workflows/`), so ensure these commands pass before submitting your PR.
 
+### PostgreSQL migrations
+
+Migration files must be named `NNNN_snake_case.sql` with a unique, strictly
+monotonic version. CI validates numbering and rejects unsafe PostgreSQL
+operations on the production-table set in
+`scripts/migration-production-tables.json`.
+
+Before opening a database migration PR, run:
+
+```bash
+node scripts/validate-migrations.cjs
+node scripts/migration-safety-linter.cjs
+bash scripts/test-migrations.sh
+```
+
+Use expand-and-contract for NOT NULL additions and destructive changes.
+Existing-table index creation must use `CREATE INDEX CONCURRENTLY` and execute
+without a transaction block. The N-1 compatibility check builds `HEAD^` and
+runs it against the N schema:
+
+```bash
+PREVIOUS_API_REF=HEAD^ bash scripts/check-n-1-compatibility.sh
+```
+
+The migration scripts require Docker. Existing production migration history
+must not be renamed or edited silently: verify `_sqlx_migrations` first and
+use a forward-only reconciliation migration when deployed versions conflict.
+
 ## Submitting a PR
 
 1. Fork and branch from `main`.

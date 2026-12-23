@@ -1,0 +1,39 @@
+name: PostgreSQL Migration Safety
+
+on:
+  pull_request:
+    paths:
+      - "api/src/db/migrations/**"
+      - "scripts/*migration*"
+      - "scripts/check-n-1-compatibility.sh"
+      - ".github/workflows/migration-safety.yml"
+  push:
+    branches: [main, master]
+    paths:
+      - "api/src/db/migrations/**"
+      - "scripts/*migration*"
+      - "scripts/check-n-1-compatibility.sh"
+  workflow_dispatch:
+
+jobs:
+  migration-safety:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate migration numbering
+        run: node scripts/validate-migrations.cjs
+      - name: Lint PostgreSQL migration safety
+        run: node scripts/migration-safety-linter.cjs
+      - name: Fresh and seeded migration tests
+        run: bash scripts/test-migrations.sh
+      - name: N-1 API compatibility against N schema
+        run: bash scripts/check-n-1-compatibility.sh

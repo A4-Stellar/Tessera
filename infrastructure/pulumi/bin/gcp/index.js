@@ -13,6 +13,7 @@ function createNetwork(options) {
     const network = new gcp.compute.Network(`${options.name}-vpc`, {
         project,
         autoCreateSubnetworks: false,
+        description: "Tessera private application network",
     }, { parent: options.parent });
     const subnet = new gcp.compute.Subnetwork(`${options.name}-subnet`, {
         project,
@@ -21,7 +22,23 @@ function createNetwork(options) {
         ipCidrRange: "10.30.0.0/20",
         privateIpGoogleAccess: true,
     }, { parent: options.parent });
-    return { networkId: network.id, subnetIds: pulumi.output([subnet.id]) };
+    const privateRange = new gcp.compute.GlobalAddress(`${options.name}-private-range`, {
+        project,
+        purpose: "VPC_PEERING",
+        addressType: "INTERNAL",
+        prefixLength: 16,
+        network: network.id,
+    }, { parent: options.parent });
+    new gcp.servicenetworking.Connection(`${options.name}-private-service-access`, {
+        network: network.id,
+        service: "servicenetworking.googleapis.com",
+        reservedPeeringRanges: [privateRange.name],
+    }, { parent: options.parent });
+    return {
+        networkId: network.id,
+        subnetIds: pulumi.output([subnet.id]),
+        privateRangeName: privateRange.name,
+    };
 }
 function createData(options) {
     const config = new pulumi.Config("gcp");
@@ -35,7 +52,12 @@ function createData(options) {
             tier: "db-custom-2-7680",
             diskAutoresize: true,
             diskAutoresizeLimit: 256,
-            ipConfiguration: { ipv4Enabled: true, requireSsl: true },
+            ipConfiguration: {
+                ipv4Enabled: false,
+                privateNetwork: options.network.networkId,
+                requireSsl: true,
+                allocatedIpRange: options.network.privateRangeName,
+            },
             backupConfiguration: { enabled: true, pointInTimeRecoveryEnabled: true },
         },
         deletionProtection: options.environment === "prod",
@@ -49,7 +71,7 @@ function createData(options) {
         project,
         instance: instance.name,
         name: "tessera_app",
-        password: config.requireSecret("dbPassword"),
+        password: new pulumi.Config().requireSecret("dbPassword"),
     }, { parent: options.parent });
     const cache = new gcp.redis.Instance(`${options.name}-memorystore`, {
         project,
@@ -59,6 +81,7 @@ function createData(options) {
         authorizedNetwork: options.network.networkId,
         connectMode: "PRIVATE_SERVICE_ACCESS",
         redisVersion: "REDIS_7_0",
+        labels: { environment: options.environment, project: "tessera", managed_by: "pulumi" },
     }, { parent: options.parent });
     return { databaseEndpoint: instance.firstIpAddress, cacheEndpoint: cache.host };
 }

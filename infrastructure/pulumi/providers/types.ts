@@ -7,11 +7,13 @@ export interface NetworkOutputs {
     databaseSecurityGroupId?: pulumi.Output<string>;
     cacheSecurityGroupId?: pulumi.Output<string>;
     resourceGroupName?: pulumi.Output<string>;
+    privateRangeName?: pulumi.Output<string>;
 }
 
 export interface DataOutputs {
     databaseEndpoint: pulumi.Output<string>;
     cacheEndpoint: pulumi.Output<string>;
+    secretStoreId?: pulumi.Output<string>;
 }
 
 export interface AppOutputs {

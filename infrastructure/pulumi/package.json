@@ -4,26 +4,28 @@
   "main": "index.js",
   "scripts": {
     "build": "tsc",
-    "test": "mocha -r ts-node/register tests/**/*.test.ts"
+    "test": "mocha -r ts-node/register tests/**/*.test.ts",
+    "validate:migrations": "node ../../scripts/validate-migrations.cjs && node ../../scripts/migration-safety-linter.cjs",
+    "test:migrations": "../../scripts/test-migrations.sh",
+    "test:n-1": "../../scripts/check-n-1-compatibility.sh"
   },
   "dependencies": {
-    "@pulumi/pulumi": "^3.0.0",
     "@pulumi/aws": "^6.0.0",
     "@pulumi/azure-native": "^3.32.2",
+    "@pulumi/cloudflare": "^5.0.0",
     "@pulumi/gcp": "^7.0.0",
-    "@pulumi/cloudflare": "^5.0.0"
+    "@pulumi/policy": "^1.22.0",
+    "@pulumi/pulumi": "^3.0.0"
   },
   "overrides": {
-    "cross-spawn": "^7.1.1"
+    "brace-expansion@<1.1.21": "1.1.21"
   },
   "devDependencies": {
+    "@types/chai": "^5.2.3",
     "@types/mocha": "^10.0.10",
     "chai": "^5.2.1",
     "mocha": "^11.7.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.0.0"
-  },
-  "overrides": {
-    "brace-expansion@<1.1.21": "1.1.21"
   }
 }

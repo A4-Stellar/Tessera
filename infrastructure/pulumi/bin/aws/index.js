@@ -13,7 +13,12 @@ function createNetwork(options) {
         cidrBlock: "10.20.0.0/16",
         enableDnsHostnames: true,
         enableDnsSupport: true,
-        tags: { Environment: options.environment, Project: "tessera" },
+        tags: {
+            Environment: options.environment,
+            Project: "tessera",
+            DataClassification: "regulated",
+            ManagedBy: "pulumi",
+        },
     }, { parent: options.parent });
     const publicSubnet = new aws.ec2.Subnet(`${options.name}-public-a`, {
         vpcId: vpc.id,
@@ -76,6 +81,12 @@ function createData(options) {
         dbSubnetGroupName: databaseSubnets.name,
         vpcSecurityGroupIds: options.network.databaseSecurityGroupId.apply(id => [id]),
         storageEncrypted: true,
+        tags: {
+            Environment: options.environment,
+            Project: "tessera",
+            DataClassification: "regulated",
+            ManagedBy: "pulumi",
+        },
         serverlessv2ScalingConfiguration: { minCapacity: 0.5, maxCapacity: 8 },
         skipFinalSnapshot: options.environment !== "prod",
         deletionProtection: options.environment === "prod",

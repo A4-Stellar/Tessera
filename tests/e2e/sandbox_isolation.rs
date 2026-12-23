@@ -10,7 +10,7 @@ const API: &str = "http://localhost:8081";
 
 #[test]
 fn migration_enforces_force_row_level_security() {
-    let sql = include_str!("../../api/src/db/migrations/0005_sandbox_tenant_rls.sql");
+    let sql = include_str!("../../api/src/db/migrations/0008_sandbox_tenant_rls.sql");
     for table in [
         "sandbox_assets",
         "sandbox_holders",
